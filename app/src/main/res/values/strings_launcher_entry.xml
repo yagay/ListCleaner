@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="lc_launcher_entry_title">App entry</string>
+    <string name="lc_hide_launcher_icon">Hide launcher icon</string>
+    <string name="lc_hide_launcher_icon_help">Remove the normal launcher entry. Open ListCleaner from LSPosed → Modules → ListCleaner → Launch. Some launchers may still display an app details entry.</string>
+    <string name="lc_hide_launcher_icon_confirm">First check that you can open ListCleaner from LSPosed. After hiding the launcher entry, use LSPosed to return here and turn this switch off.</string>
+    <string name="lc_hide_launcher_icon_error">Unable to change the launcher entry safely. Check that the LSPosed settings entry is available.</string>
+</resources>
