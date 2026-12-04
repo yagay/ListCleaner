@@ -53,6 +53,52 @@ object NotificationCleanupController {
     private val mutableConnected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = mutableConnected.asStateFlow()
     @Volatile private var listener: ListCleanerNotificationListener? = null
+    @Volatile private var foregroundSession = false
+
+    fun startForegroundSession(context: Context) {
+        foregroundSession = true
+        loadHistory(context.applicationContext)
+        val component = android.content.ComponentName(context, ListCleanerNotificationListener::class.java)
+        if (androidx.core.app.NotificationManagerCompat.getEnabledListenerPackages(context)
+                .contains(context.packageName)) {
+            runCatching { NotificationListenerService.requestRebind(component) }
+        }
+    }
+
+    fun stopForegroundSession() {
+        foregroundSession = false
+        listener?.let { current ->
+            detach(current)
+            runCatching { current.requestUnbind() }
+        }
+    }
+
+    internal fun acceptHookHistory(context: Context, encoded: String): Boolean {
+        if (encoded.length !in 2..350_000) return false
+        val rows = runCatching {
+            val array = JSONArray(encoded)
+            if (array.length() > 1024) return false
+            (0 until array.length()).mapNotNull { index ->
+                val item = array.getJSONObject(index)
+                val pkg = item.getString("pkg")
+                val channel = item.getString("channel")
+                val user = item.getInt("user")
+                if (!com.yagay.ListCleaner.domain.PackageIdentity.valid(pkg) ||
+                    channel.length !in 1..512 || user !in 0..21474) null
+                else ActiveNotificationRow("observed:hook:$index", pkg, channel, user,
+                    item.optBoolean("protected", true), item.optString("category").take(64).ifBlank { null })
+            }
+        }.getOrNull() ?: return false
+        synchronized(this) {
+            loadHistory(context)
+            rows.forEach { history[observationKey(it)] = it }
+            while (history.size > 4000) history.remove(history.keys.first())
+            mutableHistory.value = history.values.toList()
+            mutableScan.value = mutableScan.value.copy(observed = history.size)
+            saveHistory(context)
+        }
+        return true
+    }
     private const val HISTORY_PREF = "notification_observation"
     private const val HISTORY_KEY = "channels_v1"
 
@@ -108,6 +154,10 @@ object NotificationCleanupController {
 
 
     internal fun attach(value: ListCleanerNotificationListener) {
+        if (!foregroundSession) {
+            runCatching { value.requestUnbind() }
+            return
+        }
         listener = value
         loadHistory(value.applicationContext)
         mutableConnected.value = true

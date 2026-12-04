@@ -1,8 +1,8 @@
 package com.yagay.ListCleaner.xposed
 
 import android.content.Context
-import android.net.Uri
 import android.os.Bundle
+import com.yagay.ListCleaner.runtime.HookCaptureMailbox
 import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshot
@@ -12,7 +12,7 @@ import java.util.concurrent.Executors
 /**
  * Captures only component and package identifiers. Never write Hook RemotePreferences:
  * the LSPosed remote store is read-only inside hooked processes on supported builds.
- * Transport on a worker through an authenticated manager-owned provider instead.
+ * Cache on a worker; the manager retrieves observations only while visible or previewing.
  */
 internal class RuntimeInterfaceCaptureWriter(
     private val record: (String) -> Unit,
@@ -58,7 +58,7 @@ internal class RuntimeInterfaceCaptureWriter(
             truncated = uniquePackages.size > RuntimeInterfaceSnapshotCodec.MAX_PACKAGES ||
                 uniqueComponents.size > RuntimeInterfaceSnapshotCodec.MAX_PACKAGES,
         )
-        // Bind to immutable identifiers before enqueue: never retain a Resolver Activity.
+        // Bind to immutable identifiers before enqueue: never retain a Resolver Activity in the mailbox.
         executor.execute {
             runCatching {
                 val encoded = RuntimeInterfaceSnapshotCodec.encode(snapshot)
@@ -66,7 +66,7 @@ internal class RuntimeInterfaceCaptureWriter(
                     record("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=unencodable")
                     return@execute
                 }
-                val key = "$kind/$source/$userId/$callerUid/$requestAction/$requestMimeType/$requestHost"
+                val key = "$kind/$source/$userId/$callerUid/$requestAction/$requestMimeType/$requestHost/$requestToken"
                 // RoleController/ShortcutService return package-only lists.
                 // Component-only deduplication incorrectly drops a changed package list.
                 val digest = buildString {
@@ -97,18 +97,15 @@ internal class RuntimeInterfaceCaptureWriter(
                     putString(RuntimeCaptureContract.KEY_SNAPSHOT, encoded)
                     putBoolean(RuntimeCaptureContract.KEY_ORDERED, resolverOrdered)
                 }
-                val result = ctx.contentResolver.call(
-                    Uri.parse("content://${RuntimeCaptureContract.AUTHORITY}"),
-                    RuntimeCaptureContract.METHOD_PUBLISH, null, extras
-                )
-                if (result?.getBoolean("accepted", false) != true) {
-                    record("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=receiver_rejected")
+                if (!HookCaptureMailbox.store(ctx, key, RuntimeCaptureContract.METHOD_PUBLISH,
+                        extras, encoded.length)) {
+                    record("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=mailbox_rejected")
                     return@execute
                 }
                 lastKey = key
                 lastContent = digest
                 lastMillis = now
-                record("RUNTIME_RETURN_CAPTURE_DELIVERED kind=$kind source=$source count=${snapshot.totalComponents}")
+                record("RUNTIME_RETURN_CAPTURE_CACHED kind=$kind source=$source count=${snapshot.totalComponents}")
             }.onFailure {
                 record("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=${it.javaClass.name}")
             }

@@ -1,8 +1,8 @@
 package com.yagay.ListCleaner.xposed
 
 import android.content.Context
-import android.net.Uri
 import android.os.Bundle
+import com.yagay.ListCleaner.runtime.HookCaptureMailbox
 import android.os.UserManager
 import android.content.pm.LauncherApps
 import android.content.pm.ShortcutInfo
@@ -23,8 +23,6 @@ import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.TimeUnit
 
 /**
  * Read-only inventory from the real HOME process, which already holds Android's
@@ -38,11 +36,10 @@ class LauncherShortcutObserverModule : XposedModule() {
     @Volatile private var processName = ""
     @Volatile private var started = false
     private val main = Handler(Looper.getMainLooper())
-    private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
+    private val worker = Executors.newSingleThreadExecutor { task ->
         Thread(task, "ListCleaner-LauncherShortcuts").apply { isDaemon = true }
     }
-    // RemotePreferences are read-only in hooked launcher processes. Send observations
-    // to the manager-owned provider, and do not erase a locked profile's prior rows.
+    // Cache in the HOME process and scan only on an authenticated manager request.
     private val deferredUntil = ConcurrentHashMap<Int, Long>()
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
@@ -98,21 +95,30 @@ class LauncherShortcutObserverModule : XposedModule() {
         runCatching { launcher.registerCallback(callback, main) }.onFailure {
             record("CALLBACK_UNAVAILABLE error=${it.javaClass.simpleName}")
         }
-        // Query once on startup, then refresh on broadcasts and periodically in
-        // case a ShortcutService event was missed while the launcher was idle.
-        refreshSoon()
-        worker.scheduleWithFixedDelay({ scan(context, launcher) },
-            REFRESH_MINUTES, REFRESH_MINUTES, TimeUnit.MINUTES)
+        // An authenticated manager request is the only trigger for inventory scans.
+        // Launcher callbacks mark inventory dirty; they never start the manager or scan.
+        HookCaptureMailbox.registerRequestListener(context) { requestScan(context, launcher) }
         record("OBSERVER_READY launcher=${context.packageName}")
     }
 
-    private fun refreshSoon() {
-        if (!worker.isShutdown) worker.execute {
-            // Coalesce frequent callbacks without blocking launcher/UI threads.
-            if (System.currentTimeMillis() - lastScan >= MIN_SCAN_INTERVAL_MS) {
-                val context = currentApplication()
-                val launcher = context?.getSystemService(LauncherApps::class.java)
-                if (context != null && launcher != null) scan(context, launcher)
+    private val dirty = java.util.concurrent.atomic.AtomicBoolean(true)
+    private val scanPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun refreshSoon() { dirty.set(true) }
+
+    private fun requestScan(context: Context, launcher: LauncherApps) {
+        val now = System.currentTimeMillis()
+        val age = now - lastScan
+        if (age in 0 until MIN_SCAN_INTERVAL_MS ||
+            (!dirty.get() && age in 0 until 60_000L)) return
+        if (!scanPending.compareAndSet(false, true)) return
+        worker.execute {
+            try {
+                dirty.set(false)
+                lastScan = System.currentTimeMillis()
+                scan(context, launcher)
+            } finally {
+                scanPending.set(false)
             }
         }
     }
@@ -203,7 +209,7 @@ class LauncherShortcutObserverModule : XposedModule() {
                 record("SCAN_OK user=$userId observed=${records.size} persisted=${records.size}")
             } else {
                 failed++
-                record("SCAN_FAILED user=$userId reason=provider_publish_failed observed=${records.size} snapshot=retained")
+                record("SCAN_FAILED user=$userId reason=mailbox_cache_failed observed=${records.size} snapshot=retained")
             }
         }
         lastScan = System.currentTimeMillis()
@@ -232,12 +238,10 @@ class LauncherShortcutObserverModule : XposedModule() {
                 putInt(RuntimeCaptureContract.KEY_SHORTCUT_USER, userId)
                 putString(RuntimeCaptureContract.KEY_SHORTCUTS, encoded)
             }
-            context.contentResolver.call(
-                Uri.parse("content://${RuntimeCaptureContract.AUTHORITY}"),
-                RuntimeCaptureContract.METHOD_PUBLISH_SHORTCUTS, null, extras
-            )?.getBoolean("accepted", false) == true
+            HookCaptureMailbox.store(context, "launcher-shortcuts/$userId",
+                RuntimeCaptureContract.METHOD_PUBLISH_SHORTCUTS, extras, encoded.length)
         }.onFailure {
-            record("SCAN_PUBLISH_FAILED user=$userId error=${it.javaClass.simpleName}")
+            record("SCAN_CACHE_FAILED user=$userId error=${it.javaClass.simpleName}")
         }.getOrDefault(false)
     }
 
@@ -255,14 +259,13 @@ class LauncherShortcutObserverModule : XposedModule() {
 
     private companion object {
         const val TAG = "ListCleaner.LauncherObserver"
-        const val REFRESH_MINUTES = 4L
         const val MIN_SCAN_INTERVAL_MS = 4_000L
         const val MAX_SHORTCUTS = 1024
         const val LOCKED_RETRY_MS = 45_000L
         val LAUNCHERS = setOf(
             "com.android.launcher", "com.android.launcher3",
             "com.google.android.apps.nexuslauncher",
-            "com.miui.home", "com.sec.android.app.launcher",
+            "com.miui.home", "com.sec.android.app.launcher", "com.oplus.launcher",
         )
     }
 }

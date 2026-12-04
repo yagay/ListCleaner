@@ -1,11 +1,6 @@
 package com.yagay.ListCleaner.runtime
 
-import android.content.ContentProvider
-import android.content.ContentValues
 import android.content.pm.ApplicationInfo
-import android.database.Cursor
-import android.net.Uri
-import android.os.Binder
 import android.os.Bundle
 import android.os.Process
 import com.yagay.ListCleaner.domain.AndroidUid
@@ -23,17 +18,24 @@ import kotlinx.serialization.json.Json
  * One-way, UID-verified bridge from system_server / the real Resolver process into the
  * manager's private storage. Hook RemotePreferences is intentionally read-only.
  *
- * No provider query, file access or public read route is exposed. App rules are never mutated.
+ * No exported provider or file access route. App rules are never mutated.
  */
-class RuntimeCaptureProvider : ContentProvider() {
-    override fun onCreate(): Boolean = true
+internal class RuntimeCaptureStore {
 
-    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
-        if (method == RuntimeCaptureContract.METHOD_PUBLISH_SHORTCUTS) return acceptShortcutSnapshot(extras)
+    internal fun trustedPublisher(ctx: android.content.Context, uid: Int): Boolean =
+        trustedFrameworkUid(ctx, uid) || TRUSTED_LAUNCHERS.any { trustedSystemPackage(ctx, uid, it) }
+
+    @Synchronized
+    internal fun accept(ctx: android.content.Context, callingUid: Int, method: String, extras: Bundle?): Bundle? {
+        if (method == RuntimeCaptureContract.METHOD_PUBLISH_SHORTCUTS)
+            return acceptShortcutSnapshot(ctx, callingUid, extras)
+        if (method == RuntimeCaptureContract.METHOD_PUBLISH_NOTIFICATION_HISTORY) {
+            if (!trustedSystemPackage(ctx, callingUid, "com.android.systemui")) return null
+            val history = extras?.getString(RuntimeCaptureContract.KEY_NOTIFICATION_HISTORY) ?: return null
+            return Bundle().apply { putBoolean("accepted", NotificationCleanupController.acceptHookHistory(ctx, history)) }
+        }
         if (method != RuntimeCaptureContract.METHOD_PUBLISH) return null
-        val ctx = context ?: return null
-        val callingUid = Binder.getCallingUid()
-        if (!trustedFrameworkUid(callingUid)) return null
+        if (!trustedFrameworkUid(ctx, callingUid)) return null
         val kind = extras?.getString("kind")?.let {
             IntentKind.entries.firstOrNull { candidate -> candidate.name == it }
         } ?: return null
@@ -60,17 +62,22 @@ class RuntimeCaptureProvider : ContentProvider() {
             isNfcPayment -> RuntimeInterfaceSnapshotCodec.keyForNfcPayment(snapshot.callerUserId)
             else -> RuntimeInterfaceSnapshotCodec.key(kind)
         }
-        ctx.getSharedPreferences(RuntimeCaptureContract.PREFS, android.content.Context.MODE_PRIVATE)
-            .edit().apply {
-                putString(key, encoded)
+        val prefs = ctx.getSharedPreferences(RuntimeCaptureContract.PREFS, android.content.Context.MODE_PRIVATE)
+        fun newer(slot: String): Boolean =
+            (RuntimeInterfaceSnapshotCodec.decode(prefs.getString(slot, null), kind)?.capturedAtMillis
+                ?: 0L) <= snapshot.capturedAtMillis
+        prefs.edit().apply {
+                if (newer(key)) putString(key, encoded)
                 // Preserve the older key for readers predating per-user snapshots.
                 if (isRoleEligibility && snapshot.source == "ROLE_CONTROLLER_RETURN" &&
                     snapshot.callerUserId == AndroidUid.userId(callingUid)) {
-                    putString(RuntimeInterfaceSnapshotCodec.keyForRoleEligibility(kind), encoded)
+                    val slot = RuntimeInterfaceSnapshotCodec.keyForRoleEligibility(kind)
+                    if (newer(slot)) putString(slot, encoded)
                 }
                 if (!ordered && !isRoleEligibility && !isNfcPayment &&
                     snapshot.callerUid >= 0) {
-                    putString(RuntimeInterfaceSnapshotCodec.keyForCaller(kind, snapshot.callerUid), encoded)
+                    val slot = RuntimeInterfaceSnapshotCodec.keyForCaller(kind, snapshot.callerUid)
+                    if (newer(slot)) putString(slot, encoded)
                 }
             }.apply()
         PreviewCaptureSessionStore.recordIfMatching(ctx, snapshot, encoded)
@@ -82,12 +89,10 @@ class RuntimeCaptureProvider : ContentProvider() {
      * Validate the Binder UID, not a caller-supplied package name. Cross-profile rows are
      * permitted only from this trusted launcher and never grant rule mutation.
      */
-    private fun acceptShortcutSnapshot(extras: Bundle?): Bundle? {
-        val ctx = context ?: return null
-        val uid = Binder.getCallingUid()
+    private fun acceptShortcutSnapshot(ctx: android.content.Context, uid: Int, extras: Bundle?): Bundle? {
         val launcher = extras?.getString(RuntimeCaptureContract.KEY_LAUNCHER_PACKAGE)
             ?: return null
-        if (launcher !in TRUSTED_LAUNCHERS || !trustedSystemPackage(uid, launcher)) return null
+        if (launcher !in TRUSTED_LAUNCHERS || !trustedSystemPackage(ctx, uid, launcher)) return null
         val user = extras.getInt(RuntimeCaptureContract.KEY_SHORTCUT_USER, -1)
         if (user !in 0..21474) return null
         val encoded = extras.getString(RuntimeCaptureContract.KEY_SHORTCUTS)
@@ -102,12 +107,12 @@ class RuntimeCaptureProvider : ContentProvider() {
         val saved = ObservedEntryCache(ctx).replaceLauncherSnapshot(user, payload.entries)
         // Invalidate only after the manager has accepted the complete snapshot, so
         // the currently displayed space refreshes without a manual rescan.
-        if (saved) (ctx.applicationContext as? ListCleanerApp)?.catalog?.invalidate()
+        if (saved) (ctx.applicationContext as? ListCleanerApp)?.invalidateCatalogIfInitialized()
         return Bundle().apply { putBoolean("accepted", saved) }
     }
 
-    private fun trustedSystemPackage(uid: Int, packageName: String): Boolean {
-        val pm = context?.packageManager ?: return false
+    private fun trustedSystemPackage(ctx: android.content.Context, uid: Int, packageName: String): Boolean {
+        val pm = ctx.packageManager
         if (packageName !in pm.getPackagesForUid(uid).orEmpty()) return false
         return runCatching {
             @Suppress("DEPRECATION")
@@ -116,9 +121,9 @@ class RuntimeCaptureProvider : ContentProvider() {
         }.getOrDefault(false)
     }
 
-    private fun trustedFrameworkUid(uid: Int): Boolean {
+    private fun trustedFrameworkUid(ctx: android.content.Context, uid: Int): Boolean {
         if (uid == Process.SYSTEM_UID) return true
-        val pm = context?.packageManager ?: return false
+        val pm = ctx.packageManager
         @Suppress("DEPRECATION")
         return pm.getPackagesForUid(uid).orEmpty().any { pkg ->
             if (pkg !in TRUSTED_PROCESS_PACKAGES) return@any false
@@ -135,7 +140,7 @@ class RuntimeCaptureProvider : ContentProvider() {
         val ordered = value.source in ORDERED_SOURCES
         if (value.source !in ORDERED_SOURCES && value.source !in RETURN_SOURCES) return false
         if (ordered && value.callerPackage.substringBefore(':') !in
-            setOf("android", "system", "com.android.intentresolver")) return false
+            setOf("android", "system", "com.android.intentresolver", "com.oplus.resolver", "com.coloros.resolver")) return false
         if (value.source in setOf("ROLE_CONTROLLER_ORIGINAL", "ROLE_CONTROLLER_RETURN")) {
             if (value.requestAction != "android.app.role." + value.kind ||
                 value.callerPackage.substringBefore(':') !in setOf(
@@ -155,19 +160,11 @@ class RuntimeCaptureProvider : ContentProvider() {
         return !value.truncated || !ordered // partial observations must not claim final order
     }
 
-    override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
-                       selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = null
-    override fun getType(uri: Uri): String? = null
-    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
-    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
-    override fun update(uri: Uri, values: ContentValues?, selection: String?,
-                        selectionArgs: Array<out String>?): Int = 0
-
     companion object {
         private val TRUSTED_LAUNCHERS = setOf(
             "com.android.launcher", "com.android.launcher3",
             "com.google.android.apps.nexuslauncher", "com.miui.home",
-            "com.sec.android.app.launcher",
+            "com.sec.android.app.launcher", "com.oplus.launcher",
         )
         private val ORDERED_SOURCES = setOf("CHOOSER_ADAPTER_ORDER", "RESOLVER_RANKED_ORDER")
         private val RETURN_SOURCES = setOf(
@@ -178,7 +175,8 @@ class RuntimeCaptureProvider : ContentProvider() {
         private val TRUSTED_PROCESS_PACKAGES = setOf(
             "com.android.intentresolver", "com.android.settings",
             "com.android.permissioncontroller", "com.google.android.permissioncontroller",
-            "com.google.android.documentsui", "com.android.systemui", "com.android.nfc",
+            "com.google.android.documentsui", "com.android.documentsui", "com.android.systemui", "com.android.nfc",
+            "com.oplus.resolver", "com.coloros.resolver",
         )
     }
 }

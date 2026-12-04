@@ -74,6 +74,7 @@ class AospSurfaceFilterModule : XposedModule() {
                     "onRenderList", 1, "shade") { chain ->
                     val args = chain.args.toTypedArray()
                     val entries = args[0] as? List<*> ?: return@install proceedOriginal(chain)
+                    runCatching { observeNotificationHistory(entries) }
                     if (profiles.values.all {
                             SurfaceKind.NOTIFICATION_SHADE in it.disabledCleanupSurfaces ||
                                 (it.selected(SurfaceKind.NOTIFICATION_SHADE).isEmpty() &&
@@ -214,6 +215,68 @@ class AospSurfaceFilterModule : XposedModule() {
             positions.forEachIndexed { index, position -> result[position] = ordered[index] }
         }
         return result
+    }
+
+    private val notificationHistory = linkedMapOf<String, org.json.JSONObject>()
+    private var lastNotificationHistory = 0L
+    private val notificationWorker = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "ListCleaner-NotificationHistory").apply { isDaemon = true }
+    }
+    private val notificationPublishPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Observe only metadata, never titles, bodies, actions or pending intents. */
+    private fun observeNotificationHistory(entries: List<*>) {
+        var changed = false
+        fun observe(entry: Any?) {
+            val representative = ReflectionAccess.invokeNoArg(entry, "getRepresentativeEntry") ?: entry
+            val sbn = ReflectionAccess.invokeNoArg(representative, "getSbn")
+                as? android.service.notification.StatusBarNotification ?: return
+            val n = sbn.notification ?: return
+            val pkg = sbn.packageName
+            val channel = n.channelId ?: "(default)"
+            val category = n.category.orEmpty()
+            if (channel.length > 512 || category.length > 64 || sbn.userId < 0) return
+            val key = "${sbn.userId}|$pkg|$channel|$category"
+            if (key in notificationHistory) return
+            notificationHistory[key] = org.json.JSONObject().apply {
+                put("pkg", pkg)
+                put("channel", channel)
+                put("user", sbn.userId)
+                put("category", category)
+                put("protected", notificationPackage(entry) == null)
+            }
+            changed = true
+        }
+        entries.take(1024).forEach { entry ->
+            observe(entry)
+            (ReflectionAccess.invokeNoArg(entry, "getChildren") as? Collection<*>)
+                ?.take(1024)?.forEach(::observe)
+        }
+        while (notificationHistory.size > 1024) notificationHistory.remove(notificationHistory.keys.first())
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!changed && now - lastNotificationHistory < 30_000L) return
+        val ctx = runCatching {
+            Class.forName("android.app.ActivityThread").getDeclaredMethod("currentApplication")
+                .invoke(null) as? android.content.Context
+        }.getOrNull() ?: return
+        if (!notificationPublishPending.compareAndSet(false, true)) return
+        // Snapshot immutable row objects, serialize off SystemUI's render thread.
+        val snapshot = notificationHistory.values.toList()
+        lastNotificationHistory = now
+        notificationWorker.execute {
+            try {
+                val encoded = org.json.JSONArray(snapshot).toString()
+                if (encoded.length <= 350_000) {
+                    val contract = com.yagay.ListCleaner.domain.RuntimeCaptureContract
+                    com.yagay.ListCleaner.runtime.HookCaptureMailbox.store(ctx, "notification-history",
+                        contract.METHOD_PUBLISH_NOTIFICATION_HISTORY, android.os.Bundle().apply {
+                            putString(contract.KEY_NOTIFICATION_HISTORY, encoded)
+                        }, encoded.length)
+                }
+            } finally {
+                notificationPublishPending.set(false)
+            }
+        }
     }
 
     private fun shouldHideNotification(entry: Any?): Boolean {

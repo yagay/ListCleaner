@@ -91,8 +91,10 @@ class ListCleanerApp : Application(), XposedServiceHelper.OnServiceListener {
         }
     }
 
-    override fun onCreate() {
-        super.onCreate()
+    /** A receiver/job cold start must not bootstrap UI catalogs or the LSPosed manager connection. */
+    @Synchronized
+    fun ensureManagerInitialized() {
+        if (::catalog.isInitialized) return
         mutableSyncStatus.value = getString(R.string.runtime_waiting_connection)
         mutableRuntime.value = RuntimeStatus(message = getString(R.string.runtime_waiting_verify))
         spaces = UserSpaceManager(this)
@@ -124,6 +126,10 @@ class ListCleanerApp : Application(), XposedServiceHelper.OnServiceListener {
                 .debounce(CONFIG_SYNC_DEBOUNCE_MS)
                 .collect { synchronize() }
         }
+    }
+
+    fun invalidateCatalogIfInitialized(packageName: String? = null) {
+        if (::catalog.isInitialized) catalog.invalidate(packageName)
     }
 
     override fun onServiceBind(service: XposedService) {

@@ -55,8 +55,22 @@ import java.time.format.DateTimeFormatter
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 class MainActivity : ComponentActivity() {
+    override fun onStart() {
+        super.onStart()
+        com.yagay.ListCleaner.runtime.ManagerCaptureInbox.start(this)
+        com.yagay.ListCleaner.runtime.NotificationCleanupController.startForegroundSession(this)
+    }
+
+    override fun onStop() {
+        com.yagay.ListCleaner.runtime.ManagerCaptureInbox.stop()
+        com.yagay.ListCleaner.runtime.NotificationCleanupController.stopForegroundSession()
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Log.i("ListCleaner.MainActivity", "MANAGER_ACTIVITY_CREATED action=${intent?.action} flags=${intent?.flags}")
+        (application as com.yagay.ListCleaner.ListCleanerApp).ensureManagerInitialized()
         val savedMode = UiAppearanceStore.readColorMode(this)
         val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
