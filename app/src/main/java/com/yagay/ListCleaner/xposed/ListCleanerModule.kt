@@ -279,11 +279,14 @@ class ListCleanerModule : XposedModule() {
 
     private fun installSystemServerQueryHooks(classLoader: ClassLoader) {
         var installed = 0
+        var resolvedClasses = 0
+        val missingClasses = mutableListOf<Pair<String, String>>()
         SYSTEM_QUERY_CLASSES.forEach { className ->
             val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrElse {
-                record("CLASS_UNAVAILABLE class=$className error=${it.javaClass.name}")
+                missingClasses += className to it.javaClass.name
                 return@forEach
             }
+            resolvedClasses++
             runCatching {
                 generateSequence(clazz as Class<*>?) { it.superclass }
                     .flatMap { it.declaredMethods.asSequence() }
@@ -295,6 +298,11 @@ class ListCleanerModule : XposedModule() {
                 emptyList()
             }.forEach { method ->
                 if (installHook(method, Layer.SYSTEM)) installed++
+            }
+        }
+        if (resolvedClasses == 0) {
+            missingClasses.forEach { (className, errorName) ->
+                record("CLASS_UNAVAILABLE class=$className error=$errorName")
             }
         }
         record("SYSTEM_HOOKS new=$installed total=${installedMethods.size}")
@@ -1503,6 +1511,7 @@ class ListCleanerModule : XposedModule() {
             directShareTypes = if ((EntryGroup.SHARE in config.disabledEntryGroups || IntentKind.DIRECT_SHARE in config.disabledEntryKinds)) DirectShareTypeConfig() else config.directShareTypes,
             entryPriorities = config.priorities.apps.filterKeys { it.entryGroup() !in config.disabledEntryGroups && it !in config.disabledEntryKinds },
             digest = digest,
+            diagnostic = config.diagnostic,
         )
         policies = UserPolicyGeneration(nextSnapshot, scopeSnapshots)
         RuntimeComponentPolicy.publishForUsers(
@@ -1517,6 +1526,7 @@ class ListCleanerModule : XposedModule() {
                     directShareTypes = if ((EntryGroup.SHARE in space.disabledEntryGroups || IntentKind.DIRECT_SHARE in space.disabledEntryKinds)) DirectShareTypeConfig() else space.directShareTypes,
                     entryPriorities = space.priorities.apps.filterKeys { it.entryGroup() !in space.disabledEntryGroups && it !in space.disabledEntryKinds },
                     digest = digest,
+                    diagnostic = space.diagnostic,
                 )
             }
         )
@@ -1608,6 +1618,7 @@ class ListCleanerModule : XposedModule() {
                 entryPriorities = priorities.apps,
                 digest = "",
                 authoritative = false,
+                diagnostic = nextSnapshot.diagnostic,
             )
         )
         lastEncodedConfig = null

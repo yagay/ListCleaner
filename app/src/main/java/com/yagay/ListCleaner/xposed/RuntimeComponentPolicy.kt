@@ -6,6 +6,11 @@ import com.yagay.ListCleaner.domain.DisplayMode
 import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.isSelectableEntryKind
 
+/** Process-wide diagnostic flag shared across ListCleaner Xposed entry classes in the same process. */
+internal object RuntimeDiagnosticState {
+    @Volatile var enabled: Boolean = false
+}
+
 /** Immutable process-local policy used by all List Cleaner Xposed adapters. */
 internal data class RuntimeComponentPolicySnapshot(
     val authoritative: Boolean = false,
@@ -18,6 +23,7 @@ internal data class RuntimeComponentPolicySnapshot(
     val selectedPackagesByKind: Map<IntentKind, Set<String>> = emptyMap(),
     val entryPriorities: Map<IntentKind, List<String>> = emptyMap(),
     val digest: String = "",
+    val diagnostic: Boolean = false,
 ) {
     fun modeFor(kind: IntentKind): DisplayMode = modeOverrides[kind] ?: displayMode
     fun selected(kind: IntentKind): Set<String> = entryRulesByKind[kind].orEmpty()
@@ -37,6 +43,7 @@ internal object RuntimePolicyCompiler {
         entryPriorities: Map<IntentKind, List<String>>,
         digest: String,
         authoritative: Boolean = digest.isNotEmpty(),
+        diagnostic: Boolean = false,
     ): RuntimeComponentPolicySnapshot {
         val canonical = linkedSetOf<String>()
         val byKind = linkedMapOf<IntentKind, MutableSet<String>>()
@@ -61,6 +68,7 @@ internal object RuntimePolicyCompiler {
             selectedPackagesByKind = packagesByKind.mapValues { (_, packages) -> packages.toSet() },
             entryPriorities = priorities,
             digest = digest,
+            diagnostic = diagnostic,
         )
     }
 }
@@ -85,6 +93,7 @@ internal object RuntimeComponentPolicy {
         otherUsers: Map<Int, RuntimeComponentPolicySnapshot>,
     ) {
         generation = Generation(primary, otherUsers.toMap())
+        RuntimeDiagnosticState.enabled = primary.diagnostic || otherUsers.values.any { it.diagnostic }
     }
 
     /** Missing user policies fail open; they never inherit another user's selected entries. */
@@ -108,6 +117,7 @@ internal fun fallbackRuntimePolicy(
     entryRules: Set<String>,
     entryPriorities: Map<IntentKind, List<String>>,
     modeOverrides: Map<IntentKind, DisplayMode> = emptyMap(),
+    diagnostic: Boolean = false,
 ): RuntimeComponentPolicySnapshot = RuntimePolicyCompiler.compile(
     managerAppId = managerAppId,
     protectedComponents = emptySet(),
@@ -117,4 +127,5 @@ internal fun fallbackRuntimePolicy(
     entryPriorities = entryPriorities,
     digest = "",
     authoritative = false,
+    diagnostic = diagnostic,
 )

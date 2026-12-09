@@ -5,7 +5,7 @@ package com.yagay.ListCleaner.xposed
  * installation, failures, or other diagnostic events. One limiter belongs to one module.
  */
 internal class HookDiagnosticRateLimiter(
-    private val maxEventsPerWindow: Int = 48,
+    private val maxEventsPerWindow: Int = 24,
     private val windowMillis: Long = 5_000L,
     private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
@@ -14,12 +14,7 @@ internal class HookDiagnosticRateLimiter(
 
     @Synchronized
     fun allow(message: String): Boolean {
-        if (!message.startsWith("QUERY ") &&
-            !message.startsWith("RESULT ") &&
-            !message.startsWith("SYSTEM_CALLER_BYPASS ") &&
-            !message.startsWith("MANAGER_HIT ") &&
-            !message.startsWith("AUTHORITY_OBSERVED ")
-        ) return true
+        if (HOT_PREFIXES.none(message::startsWith)) return true
         val bucket = elapsedMillis() / windowMillis
         if (window != bucket) {
             window = bucket
@@ -27,5 +22,35 @@ internal class HookDiagnosticRateLimiter(
         }
         count++
         return count <= maxEventsPerWindow
+    }
+
+    private companion object {
+        val HOT_PREFIXES = listOf(
+            "QUERY ",
+            "QUERY_SKIP ",
+            "RESULT ",
+            "SYSTEM_CALLER_BYPASS ",
+            "MANAGER_HIT ",
+            "MANAGER_FILTER ",
+            "AUTHORITY_OBSERVED ",
+            "AUTHORITY_SNAPSHOT ",
+            "IME_BRIDGE ",
+            "SHORTCUT_QUERY ",
+            "SHORTCUT_QUERY_SKIP ",
+            "SHORTCUT_POLICY ",
+            "SHORTCUT_FILTER ",
+            "DIRECT_FILTER ",
+            "DISCOVERY_RESULT ",
+            "RUNTIME_RETURN_CAPTURE_DELIVERED ",
+            "RUNTIME_RETURN_CAPTURE_SKIPPED ",
+            "PAYMENT_RETURN ",
+            "HIT ",
+            "FILTER ",
+            "DELIVERY_HIT ",
+            "SCAN_OK ",
+            "SCAN_FINISHED ",
+            "SCAN_SKIPPED ",
+            "AUTOFILL_LEGACY_QUERY ",
+        )
     }
 }

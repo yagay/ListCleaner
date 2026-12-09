@@ -449,7 +449,9 @@ class DocumentsUiRootsModule : XposedModule() {
                         " constants=" + request.candidates
                 )
             }.onFailure {
-                record("PICKER_SNAPSHOT_FAILED error=" + it.javaClass.name)
+                if (it !is UnsupportedOperationException) {
+                    record("PICKER_SNAPSHOT_FAILED error=" + it.javaClass.name)
+                }
             }
         }
     }

@@ -8,8 +8,12 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.Process
+import com.yagay.ListCleaner.data.ObservedEntryCache
 import com.yagay.ListCleaner.domain.AndroidUid
 import com.yagay.ListCleaner.domain.IntentKind
+import com.yagay.ListCleaner.domain.OBSERVABLE_ENTRY_KINDS
+import com.yagay.ListCleaner.domain.ObservedEntryCacheCodec
+import com.yagay.ListCleaner.domain.ObservedEntryRecord
 import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshot
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshotCodec
@@ -24,9 +28,12 @@ class RuntimeCaptureProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
-        if (method != RuntimeCaptureContract.METHOD_PUBLISH) return null
         val ctx = context ?: return null
         val callingUid = Binder.getCallingUid()
+        if (method == RuntimeCaptureContract.METHOD_PUBLISH_OBSERVED) {
+            return publishObserved(ctx, callingUid, extras)
+        }
+        if (method != RuntimeCaptureContract.METHOD_PUBLISH) return null
         if (!trustedFrameworkUid(callingUid)) return null
         val kind = extras?.getString("kind")?.let {
             IntentKind.entries.firstOrNull { candidate -> candidate.name == it }
@@ -69,6 +76,58 @@ class RuntimeCaptureProvider : ContentProvider() {
             }.apply()
         PreviewCaptureSessionStore.recordIfMatching(ctx, snapshot, encoded)
         return Bundle().apply { putBoolean("accepted", true) }
+    }
+
+    private fun publishObserved(
+        ctx: android.content.Context,
+        callingUid: Int,
+        extras: Bundle?,
+    ): Bundle? {
+        val op = extras?.getString(RuntimeCaptureContract.KEY_OBSERVED_OP) ?: return null
+        val kind = extras.getString(RuntimeCaptureContract.KEY_OBSERVED_KIND)?.let { name ->
+            OBSERVABLE_ENTRY_KINDS.firstOrNull { it.name == name }
+        }
+        val userId = extras.getInt(RuntimeCaptureContract.KEY_OBSERVED_USER, -1)
+        val encoded = extras.getString(RuntimeCaptureContract.KEY_OBSERVED_ENTRIES)
+            ?.takeIf { it.isNotBlank() && it.length <= RuntimeCaptureContract.MAX_IPC_CHARS }
+            ?: return null
+        if (!trustedObservedWriterUid(callingUid, kind)) return null
+        val verified = ObservedEntryCacheCodec.decode(encoded).mapNotNull { record ->
+            record.validatedOrNull()?.takeIf { valid ->
+                (kind == null || valid.kind == kind.name) &&
+                    (userId < 0 || valid.userId == userId) &&
+                    (callingUid == Process.SYSTEM_UID ||
+                        AndroidUid.userId(callingUid) == 0 ||
+                        valid.userId == AndroidUid.userId(callingUid))
+            }
+        }
+        val cache = ObservedEntryCache(ctx)
+        when (op) {
+            RuntimeCaptureContract.OP_REPLACE_KIND -> {
+                if (kind == null || userId !in 0..21474) return null
+                cache.reconcileKind(kind, verified, userId)
+            }
+            RuntimeCaptureContract.OP_MERGE -> {
+                if (verified.isEmpty()) return Bundle().apply { putBoolean("accepted", true) }
+                cache.merge(verified)
+            }
+            else -> return null
+        }
+        return Bundle().apply { putBoolean("accepted", true) }
+    }
+
+    private fun trustedObservedWriterUid(uid: Int, kind: IntentKind?): Boolean {
+        if (trustedFrameworkUid(uid)) return true
+        if (kind != IntentKind.SHORTCUT_ITEM) return false
+        val pm = context?.packageManager ?: return false
+        @Suppress("DEPRECATION")
+        return pm.getPackagesForUid(uid).orEmpty().any { pkg ->
+            if (pkg !in TRUSTED_LAUNCHER_PACKAGES) return@any false
+            runCatching {
+                val info = pm.getApplicationInfo(pkg, 0)
+                info.uid == uid && (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            }.getOrDefault(false)
+        }
     }
 
     private fun trustedFrameworkUid(uid: Int): Boolean {
@@ -128,7 +187,13 @@ class RuntimeCaptureProvider : ContentProvider() {
         private val TRUSTED_PROCESS_PACKAGES = setOf(
             "com.android.intentresolver", "com.android.settings",
             "com.android.permissioncontroller", "com.google.android.permissioncontroller",
-            "com.google.android.documentsui", "com.android.systemui", "com.android.nfc",
+            "com.android.documentsui", "com.google.android.documentsui",
+            "com.android.systemui", "com.android.nfc",
+        )
+        private val TRUSTED_LAUNCHER_PACKAGES = setOf(
+            "com.android.launcher", "com.android.launcher3",
+            "com.google.android.apps.nexuslauncher",
+            "com.miui.home", "com.sec.android.app.launcher",
         )
     }
 }

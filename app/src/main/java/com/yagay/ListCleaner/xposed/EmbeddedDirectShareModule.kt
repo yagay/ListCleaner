@@ -185,13 +185,13 @@ class EmbeddedDirectShareModule : XposedModule() {
         if (changedLists > 0) {
             runCatching { ReflectionAccess.noArgMethod(adapter.javaClass, "notifyDataSetChanged")?.invoke(adapter) }
                 .onFailure { record("NOTIFY_FAILED profile=${profile.id} error=${it.javaClass.name}") }
-            record(
+            recordDiagnostic(
                 "FILTER profile=${profile.id} lists=$changedLists before=$beforeCount after=$afterCount " +
                     "parsed=$parsedCount selected=${selected.size} priorities=${priorities.size} " +
                     "empty=$empty observed=${observed.size} persisted=$persisted"
             )
         } else {
-            record(
+            recordDiagnostic(
                 "HIT profile=${profile.id} lists=${lists.size} parsed=$parsedCount selected=${selected.size} " +
                     "priorities=${priorities.size} empty=$empty observed=${observed.size} persisted=$persisted"
             )
@@ -330,6 +330,14 @@ class EmbeddedDirectShareModule : XposedModule() {
             ).validatedOrNull()
         } else null
         return ParsedTarget(packageName, rule, observed)
+    }
+
+    private val diagnosticLimiter = HookDiagnosticRateLimiter()
+
+    private fun recordDiagnostic(message: String) {
+        if (!RuntimeDiagnosticState.enabled) return
+        if (!diagnosticLimiter.allow(message)) return
+        record(message)
     }
 
     private fun record(message: String) {

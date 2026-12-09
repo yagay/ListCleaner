@@ -169,7 +169,7 @@ class SystemManagerEntryFilterModule : XposedModule() {
         val managerAccessibilityPreview = kind == IntentKind.ACCESSIBILITY &&
             ManagerIdentity.matches(caller.uid, policy.managerAppId)
         val returned = if (!shouldFilter(caller, policy) && !managerAccessibilityPreview) {
-            record("AUTHORITY_OBSERVED kind=$kind callerUid=${caller.uid} filterAllowed=false")
+            recordDiagnostic("AUTHORITY_OBSERVED kind=$kind callerUid=${caller.uid} filterAllowed=false")
             original
         } else {
             filterComponentResult(original, kind, caller.uid, policy, componentOf)
@@ -204,11 +204,11 @@ class SystemManagerEntryFilterModule : XposedModule() {
                 if (shouldFilter(caller, policy)) {
                     filterComponentResult(original, IntentKind.INPUT_METHOD, caller.uid, policy, ::inputMethodComponent)
                 } else {
-                    record("AUTHORITY_OBSERVED kind=${IntentKind.INPUT_METHOD} callerUid=${caller.uid} filterAllowed=false")
+                    recordDiagnostic("AUTHORITY_OBSERVED kind=${IntentKind.INPUT_METHOD} callerUid=${caller.uid} filterAllowed=false")
                     original
                 }
             } else {
-                record(
+                recordDiagnostic(
                     "IME_BRIDGE outerResult=${original?.javaClass?.name ?: "null"} callerUid=${caller.uid} " +
                         "callerProcess=${caller.process ?: "unknown"}"
                 )
@@ -260,7 +260,7 @@ class SystemManagerEntryFilterModule : XposedModule() {
         val selected = policy.selected(kind)
         val priorities = policy.priorities(kind)
         if ((policy.modeFor(kind) == DisplayMode.SHOW_ALL || selected.isEmpty()) && priorities.isEmpty()) {
-            record("MANAGER_HIT kind=$kind callerUid=$callerUid count=${result.values.size}")
+            recordDiagnostic("MANAGER_HIT kind=$kind callerUid=$callerUid count=${result.values.size}")
             return original
         }
 
@@ -284,7 +284,7 @@ class SystemManagerEntryFilterModule : XposedModule() {
             { value -> AndroidUid.userId(componentOf(value)?.applicationInfo?.uid ?: 0) },
         )
         if (removed == 0 && ordered == result.values) return original
-        record(
+        recordDiagnostic(
             "MANAGER_FILTER kind=$kind callerUid=$callerUid before=${result.values.size} " +
                 "after=${ordered.size} removed=$removed priorities=${priorities.size}"
         )
@@ -363,8 +363,13 @@ class SystemManagerEntryFilterModule : XposedModule() {
 
     private val diagnosticLimiter = HookDiagnosticRateLimiter()
 
-    private fun record(message: String) {
+    private fun recordDiagnostic(message: String) {
+        if (!RuntimeDiagnosticState.enabled) return
         if (!diagnosticLimiter.allow(message)) return
+        record(message)
+    }
+
+    private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"
         runCatching { Log.i(TAG, line) }
         runCatching { log(Log.INFO, TAG, line) }

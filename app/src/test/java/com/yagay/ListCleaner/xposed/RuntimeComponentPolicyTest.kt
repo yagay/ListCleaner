@@ -177,4 +177,26 @@ class RuntimeComponentPolicyTest {
 
         assertEquals(baseline, RuntimeComponentPolicy.snapshot())
     }
+
+    @Test
+    fun diagnosticFlagUpdatesSharedRuntimeDiagnosticState() {
+        val quiet = RuntimePolicyCompiler.compile(
+            managerAppId = 10715,
+            protectedComponents = emptySet(),
+            displayMode = DisplayMode.HIDE_SELECTED,
+            entryRules = emptySet(),
+            entryPriorities = emptyMap(),
+            digest = "diag-off",
+            diagnostic = false,
+        )
+        RuntimeComponentPolicy.publish(quiet)
+        assertFalse(RuntimeDiagnosticState.enabled)
+
+        val verbose = quiet.copy(diagnostic = true)
+        RuntimeComponentPolicy.publish(verbose)
+        assertTrue(RuntimeDiagnosticState.enabled)
+
+        RuntimeComponentPolicy.publish(quiet)
+        assertFalse(RuntimeDiagnosticState.enabled)
+    }
 }

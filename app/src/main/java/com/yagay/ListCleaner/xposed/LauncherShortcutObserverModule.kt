@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.UserHandle
+import android.os.UserManager
 import android.util.Log
 import com.yagay.ListCleaner.data.RuleRepository
 import com.yagay.ListCleaner.domain.IntentKind
@@ -40,8 +41,9 @@ class LauncherShortcutObserverModule : XposedModule() {
         getRemotePreferences(RuleRepository.REMOTE_PREFS)
     }
     private val persistence by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        RemoteObservedEntryPersistence(preferences, ::record)
+        RemoteObservedEntryPersistence(preferences, ::record) { currentApplication() }
     }
+    private val diagnosticLimiter = HookDiagnosticRateLimiter()
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
@@ -73,7 +75,7 @@ class LauncherShortcutObserverModule : XposedModule() {
             // selection. Start the observer now, but the scan itself will not
             // query without host permission. Periodic retries handle that case.
             val host = runCatching { launcher.hasShortcutHostPermission() }.getOrDefault(false)
-            if (!host) record("OBSERVER_DEFERRED reason=shortcut_host_permission_missing")
+            if (!host) recordDiagnostic("OBSERVER_DEFERRED reason=shortcut_host_permission_missing")
             started = true
             start(context.applicationContext, launcher)
         }
@@ -119,9 +121,10 @@ class LauncherShortcutObserverModule : XposedModule() {
 
     private fun scan(context: Context, launcher: LauncherApps) {
         if (!runCatching { launcher.hasShortcutHostPermission() }.getOrDefault(false)) {
-            record("SCAN_SKIPPED reason=host_permission_missing")
+            recordDiagnostic("SCAN_SKIPPED reason=host_permission_missing")
             return
         }
+        val userManager = runCatching { context.getSystemService(UserManager::class.java) }.getOrNull()
         val profiles = runCatching { launcher.profiles }.getOrElse {
             record("SCAN_FAILED reason=profile_query error=${it.javaClass.simpleName}")
             return
@@ -136,10 +139,22 @@ class LauncherShortcutObserverModule : XposedModule() {
         var count = 0
         profiles.distinctBy { it }.forEach { user ->
             val userId = ReflectionAccess.userId(user) ?: return@forEach
+            val unlocked = userManager == null ||
+                runCatching { userManager.isUserUnlocked(user) }.getOrDefault(true)
+            if (!unlocked) {
+                recordDiagnostic("SCAN_SKIPPED user=$userId reason=user_locked")
+                return@forEach
+            }
             val shortcuts = try {
                 launcher.getShortcuts(query, user)
             } catch (error: Exception) {
-                record("SCAN_FAILED user=$userId error=${error.javaClass.simpleName}")
+                if (error is IllegalStateException &&
+                    error.message?.contains("locked", ignoreCase = true) == true
+                ) {
+                    recordDiagnostic("SCAN_SKIPPED user=$userId reason=user_locked")
+                } else {
+                    record("SCAN_FAILED user=$userId error=${error.javaClass.simpleName}")
+                }
                 return@forEach
             } ?: run {
                 record("SCAN_FAILED user=$userId reason=null_response")
@@ -148,7 +163,7 @@ class LauncherShortcutObserverModule : XposedModule() {
             // An unexpected over-limit result is incomplete; never overwrite
             // last verified snapshot with a clipped selection.
             if (shortcuts.size > MAX_SHORTCUTS) {
-                record("SCAN_SKIPPED user=$userId reason=oversized count=${shortcuts.size}")
+                recordDiagnostic("SCAN_SKIPPED user=$userId reason=oversized count=${shortcuts.size}")
                 return@forEach
             }
             val now = System.currentTimeMillis()
@@ -173,11 +188,11 @@ class LauncherShortcutObserverModule : XposedModule() {
                 }.distinctBy { it.key }.toList()
             if (persistence.replaceKind(IntentKind.SHORTCUT_ITEM, records, userId)) {
                 count += records.size
-                record("SCAN_OK user=$userId shortcuts=${records.size}")
+                recordDiagnostic("SCAN_OK user=$userId shortcuts=${records.size}")
             }
         }
         lastScan = System.currentTimeMillis()
-        record("SCAN_FINISHED profiles=${profiles.size} shortcuts=$count")
+        recordDiagnostic("SCAN_FINISHED profiles=${profiles.size} shortcuts=$count")
     }
 
     private fun currentApplication(): Context? = runCatching {
@@ -185,6 +200,11 @@ class LauncherShortcutObserverModule : XposedModule() {
             .getDeclaredMethod("currentApplication")
             .invoke(null) as? Context
     }.getOrNull()
+
+    private fun recordDiagnostic(message: String) {
+        if (!RuntimeDiagnosticState.enabled) return
+        if (diagnosticLimiter.allow(message)) record(message)
+    }
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"
