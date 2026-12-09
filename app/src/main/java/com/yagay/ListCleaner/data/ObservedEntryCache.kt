@@ -29,6 +29,24 @@ internal class ObservedEntryCache(context: Context) {
         return merged
     }
 
+    /** Replaces one authority kind's observations for [userId] without affecting other kinds. */
+    @Synchronized
+    fun reconcileKind(
+        kind: IntentKind,
+        entries: Collection<ObservedEntryRecord>,
+        userId: Int = 0,
+    ): List<ObservedEntryRecord> {
+        val scoped = entries.filter { it.kind == kind.name && it.userId == userId }
+        val reconciled = ObservedEntryCacheCodec.reconcileRemote(
+            snapshot(),
+            scoped,
+            setOf(kind),
+            userId,
+        )
+        persist(reconciled)
+        return reconciled
+    }
+
     /**
      * Read the legacy aggregate snapshot plus independently persisted per-kind snapshots.
      * Per-kind keys replace only their own authority surface, preventing one Xposed process from

@@ -3,6 +3,8 @@ package com.yagay.ListCleaner.xposed
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.UserHandle
+import android.os.UserManager
 import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshot
@@ -20,6 +22,8 @@ internal class RuntimeInterfaceCaptureWriter(
     private val executor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "ListCleaner-InterfaceCapture").apply { isDaemon = true }
     }
+    private val diagnosticLimiter = HookDiagnosticRateLimiter()
+    private val failureLimiter = HookDiagnosticRateLimiter(maxEventsPerWindow = 4, windowMillis = 60_000L)
     private var lastKey = ""
     private var lastContent = ""
     private var lastMillis = 0L
@@ -63,7 +67,7 @@ internal class RuntimeInterfaceCaptureWriter(
             runCatching {
                 val encoded = RuntimeInterfaceSnapshotCodec.encode(snapshot)
                 if (encoded.isBlank()) {
-                    record("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=unencodable")
+                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=unencodable")
                     return@execute
                 }
                 val key = "$kind/$source/$userId/$callerUid/$requestAction/$requestMimeType/$requestHost"
@@ -89,7 +93,25 @@ internal class RuntimeInterfaceCaptureWriter(
                 }
                 val ctx = context?.applicationContext ?: context ?: findFrameworkContext()
                 if (ctx == null) {
-                    record("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=no_framework_context")
+                    recordFailure("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=no_framework_context")
+                    return@execute
+                }
+                // Wait until User 0 CE storage is unlocked and the manager provider is published.
+                // During Direct Boot or app update, ContentResolver.call throws IllegalArgumentException.
+                val userManager = runCatching { ctx.getSystemService(UserManager::class.java) }.getOrNull()
+                val user0Unlocked = runCatching {
+                    userManager?.isUserUnlocked(UserHandle.getUserHandleForUid(0))
+                }.getOrNull() ?: userManager?.isUserUnlocked
+                if (user0Unlocked == false) {
+                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=user_locked")
+                    return@execute
+                }
+                @Suppress("DEPRECATION")
+                val providerInfo = runCatching {
+                    ctx.packageManager.resolveContentProvider(RuntimeCaptureContract.AUTHORITY, 0)
+                }.getOrNull()
+                if (providerInfo == null) {
+                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=provider_unavailable")
                     return@execute
                 }
                 val extras = Bundle().apply {
@@ -102,17 +124,33 @@ internal class RuntimeInterfaceCaptureWriter(
                     RuntimeCaptureContract.METHOD_PUBLISH, null, extras
                 )
                 if (result?.getBoolean("accepted", false) != true) {
-                    record("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=receiver_rejected")
+                    recordFailure("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=receiver_rejected")
                     return@execute
                 }
                 lastKey = key
                 lastContent = digest
                 lastMillis = now
-                record("RUNTIME_RETURN_CAPTURE_DELIVERED kind=$kind source=$source count=${snapshot.totalComponents}")
+                recordDiagnostic("RUNTIME_RETURN_CAPTURE_DELIVERED kind=$kind source=$source count=${snapshot.totalComponents}")
             }.onFailure {
-                record("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=${it.javaClass.name}")
+                val unknownUri = it is IllegalArgumentException &&
+                    it.message?.contains("Unknown", ignoreCase = true) == true
+                if (unknownUri) {
+                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=provider_unknown")
+                } else {
+                    val detail = it.message?.replace('\n', ' ')?.take(120) ?: "none"
+                    recordFailure("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=${it.javaClass.name} message=$detail")
+                }
             }
         }
+    }
+
+    private fun recordDiagnostic(message: String) {
+        if (!RuntimeDiagnosticState.enabled) return
+        if (diagnosticLimiter.allow(message)) record(message)
+    }
+
+    private fun recordFailure(message: String) {
+        if (failureLimiter.allow(message)) record(message)
     }
 
     /** Works in both the system_server hook and the standalone IntentResolver process. */

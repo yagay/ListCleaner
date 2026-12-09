@@ -20,6 +20,7 @@ import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import kotlinx.serialization.json.Json
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 
 /** Secondary discovery barrier for Root-managed components. */
@@ -99,14 +100,21 @@ class ComponentDiscoveryFilterModule : XposedModule() {
 
     private fun installPackageManagerDiscoveryHooks(classLoader: ClassLoader) {
         var installed = 0
+        var resolvedClasses = 0
+        val missingClasses = mutableListOf<Pair<String, String>>()
         PMS_CLASSES.forEach { className ->
             val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrElse {
-                record("PMS_CLASS_UNAVAILABLE class=$className error=${it.javaClass.name}")
+                missingClasses += className to it.javaClass.name
                 return@forEach
             }
+            resolvedClasses++
             generateSequence(clazz as Class<*>?) { it.superclass }
                 .flatMap { it.declaredMethods.asSequence() }
-                .filter(::isDiscoveryQueryMethod)
+                .filter { method ->
+                    !Modifier.isAbstract(method.modifiers) &&
+                        !method.declaringClass.isInterface &&
+                        isDiscoveryQueryMethod(method)
+                }
                 .distinctBy(Method::toGenericString)
                 .forEach { method ->
                     val key = "PMS#${method.toGenericString()}"
@@ -121,6 +129,11 @@ class ComponentDiscoveryFilterModule : XposedModule() {
                         record("PMS_HOOK_FAILED method=${method.toGenericString()} error=${it.javaClass.name}")
                     }
                 }
+        }
+        if (resolvedClasses == 0) {
+            missingClasses.forEach { (className, errorName) ->
+                record("PMS_CLASS_UNAVAILABLE class=$className error=$errorName")
+            }
         }
         record("PMS_HOOKS_READY new=$installed total=${installedMethods.size}")
     }

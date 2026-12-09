@@ -172,9 +172,9 @@ class NfcPaymentModule : XposedModule() {
             callerUid = callerUid,
             requestAction = "android.nfc.cardemulation.payment",
         )
-        record("PAYMENT_RETURN user=$userId callerUid=$callerUid count=${returnedComponents.size} filtered=${filtered != values} internal=$localInternalCall manager=$managerQuery")
+        recordDiagnostic("PAYMENT_RETURN user=$userId callerUid=$callerUid count=${returnedComponents.size} filtered=${filtered != values} internal=$localInternalCall manager=$managerQuery")
         if (filtered == values) original else {
-            record("FILTER category=$category user=$userId callerUid=$callerUid before=${values.size} after=${filtered.size} selected=${selected.size}")
+            recordDiagnostic("FILTER category=$category user=$userId callerUid=$callerUid before=${values.size} after=${filtered.size} selected=${selected.size}")
             ArrayList(filtered)
         }
     }
@@ -214,6 +214,14 @@ class NfcPaymentModule : XposedModule() {
 
     private fun componentOf(value: Any?): ComponentName? =
         ReflectionAccess.invokeNoArg(value, "getComponent") as? ComponentName
+
+    private val diagnosticLimiter = HookDiagnosticRateLimiter()
+
+    private fun recordDiagnostic(message: String) {
+        if (!RuntimeDiagnosticState.enabled) return
+        if (!diagnosticLimiter.allow(message)) return
+        record(message)
+    }
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"

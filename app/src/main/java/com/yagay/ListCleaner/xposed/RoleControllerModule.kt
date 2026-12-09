@@ -130,10 +130,10 @@ class RoleControllerModule : XposedModule() {
             requestAction = roleName, requestToken = requestToken,
         )
         if (filtered == values) {
-            record("HIT role=$roleName kind=$kind count=${values.size} selectedPackages=${selectedPackages.size}")
+            recordDiagnostic("HIT role=$roleName kind=$kind count=${values.size} selectedPackages=${selectedPackages.size}")
             original
         } else {
-            record("FILTER role=$roleName kind=$kind before=${values.size} after=${filtered.size}")
+            recordDiagnostic("FILTER role=$roleName kind=$kind before=${values.size} after=${filtered.size}")
             ArrayList(filtered)
         }
     }
@@ -145,6 +145,14 @@ class RoleControllerModule : XposedModule() {
     private fun looksLikeRoleController(packageName: String): Boolean {
         val value = packageName.lowercase()
         return "permissioncontroller" in value || "rolecontroller" in value || "role.controller" in value
+    }
+
+    private val diagnosticLimiter = HookDiagnosticRateLimiter()
+
+    private fun recordDiagnostic(message: String) {
+        if (!RuntimeDiagnosticState.enabled) return
+        if (!diagnosticLimiter.allow(message)) return
+        record(message)
     }
 
     private fun record(message: String) {
