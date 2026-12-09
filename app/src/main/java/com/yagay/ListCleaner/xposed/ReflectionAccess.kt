@@ -19,11 +19,11 @@ internal object ReflectionAccess {
 
     fun hierarchyMethods(type: Class<*>): Sequence<Method> =
         generateSequence(type as Class<*>?) { it.superclass }
-            .flatMap { it.declaredMethods.asSequence() }
+            .flatMap { clazz -> runCatching { clazz.declaredMethods.asSequence() }.getOrDefault(emptySequence()) }
 
     fun hierarchyFields(type: Class<*>): Sequence<Field> =
         generateSequence(type as Class<*>?) { it.superclass }
-            .flatMap { it.declaredFields.asSequence() }
+            .flatMap { clazz -> runCatching { clazz.declaredFields.asSequence() }.getOrDefault(emptySequence()) }
 
     fun noArgMethod(type: Class<*>?, name: String): Method? {
         type ?: return null

@@ -279,34 +279,11 @@ class ListCleanerModule : XposedModule() {
     }
 
     private fun installSystemServerQueryHooks(classLoader: ClassLoader) {
-        var installed = 0
-        var resolvedClasses = 0
-        val missingClasses = mutableListOf<Pair<String, String>>()
-        SYSTEM_QUERY_CLASSES.forEach { className ->
-            val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrElse {
-                missingClasses += className to it.javaClass.name
-                return@forEach
-            }
-            resolvedClasses++
-            runCatching {
-                generateSequence(clazz as Class<*>?) { it.superclass }
-                    .flatMap { it.declaredMethods.asSequence() }
-                    .filter(::isQueryIntentActivitiesMethod)
-                    .distinctBy(Method::toGenericString)
-                    .toList()
-            }.getOrElse {
-                record("METHOD_DISCOVERY_FAILED class=$className error=${it.javaClass.name}")
-                emptyList()
-            }.forEach { method ->
-                if (installHook(method, Layer.SYSTEM)) installed++
-            }
-        }
-        if (resolvedClasses == 0) {
-            missingClasses.forEach { (className, errorName) ->
-                record("CLASS_UNAVAILABLE class=$className error=$errorName")
-            }
-        }
-        record("SYSTEM_HOOKS new=$installed total=${installedMethods.size}")
+        val result = HookDiscoveryEngine.install(classLoader, SYSTEM_QUERY_CLASSES.asIterable(),
+            ::isQueryIntentActivitiesMethod) { method -> installHook(method, Layer.SYSTEM) }
+        val active = installedMethods.count { it.endsWith("@SYSTEM") }
+        if (active == 0) record("SYSTEM_HOOKS_UNAVAILABLE resolved=${result.resolvedClasses} candidates=${result.candidates} missing=${result.missing} failures=${result.failed}")
+        record("SYSTEM_HOOKS new=${result.installed} total=${installedMethods.size}")
         installSystemVisibilityHooks(classLoader)
     }
 
@@ -735,6 +712,7 @@ class ListCleanerModule : XposedModule() {
     }
 
     private fun installHook(method: Method, layer: Layer): Boolean {
+        if (!HookDiscoveryEngine.hookable(method)) return false
         val key = "${method.declaringClass.name}#${method.toGenericString()}@$layer"
         if (!installedMethods.add(key)) return false
         return runCatching {

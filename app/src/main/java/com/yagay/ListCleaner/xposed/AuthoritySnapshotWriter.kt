@@ -13,6 +13,7 @@ internal class AuthoritySnapshotWriter(
     private val record: (String) -> Unit,
 ) {
     private val persistence = RemoteObservedEntryPersistence(preferences, record)
+    private val logger = HookLogger(record)
 
     fun replacePackages(
         kind: IntentKind,
@@ -40,9 +41,9 @@ internal class AuthoritySnapshotWriter(
                 ).validatedOrNull()
             }
             .toList()
-        val saved = persistence.replaceKind(kind, records, userId)
-        if (saved && RuntimeDiagnosticState.enabled) record("AUTHORITY_SNAPSHOT kind=$kind count=${records.size}")
-        return saved
+        val queued = persistence.replaceKind(kind, records, userId)
+        if (queued) logger.debug { "AUTHORITY_SNAPSHOT kind=$kind queued=${records.size}" }
+        return queued
     }
 
     fun replaceComponents(
@@ -70,9 +71,9 @@ internal class AuthoritySnapshotWriter(
                 ).validatedOrNull()
             }
             .toList()
-        val saved = persistence.replaceKind(kind, records, userId)
-        if (saved && RuntimeDiagnosticState.enabled) record("AUTHORITY_SNAPSHOT kind=$kind count=${records.size}")
-        return saved
+        val queued = persistence.replaceKind(kind, records, userId)
+        if (queued) logger.debug { "AUTHORITY_SNAPSHOT kind=$kind queued=${records.size}" }
+        return queued
     }
 }
 

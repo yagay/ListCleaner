@@ -1,136 +1,152 @@
 package com.yagay.ListCleaner.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.ObservedEntryCacheCodec
 import com.yagay.ListCleaner.domain.ObservedEntryRecord
-import com.yagay.ListCleaner.domain.REMOTE_AUTHORITY_SNAPSHOT_KINDS
+import com.yagay.ListCleaner.domain.OBSERVABLE_ENTRY_KINDS
+import com.yagay.ListCleaner.domain.ObservedCachePolicy
 
-/** Manager-side persistent cache for runtime-observed surfaces. */
+/** Manager-owned per-user/per-kind storage. Every read/modify/write shares one process lock. */
 internal class ObservedEntryCache(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    @Synchronized
-    fun snapshot(): List<ObservedEntryRecord> =
-        ObservedEntryCacheCodec.decode(prefs.getString(KEY_ENTRIES, null))
-
-    /** Stable token for catalog cache invalidation when observed authority content changes. */
-    fun revisionToken(): Long {
-        val encoded = prefs.getString(KEY_ENTRIES, null).orEmpty()
-        return (encoded.length.toLong() shl 32) xor (encoded.hashCode().toLong() and 0xffffffffL)
+    fun snapshot(): List<ObservedEntryRecord> = synchronized(lock) {
+        if (!migrateLocal()) return@synchronized ObservedEntryCacheCodec.decode(prefs.getString(KEY_ENTRIES, null))
+        snapshotLocked()
     }
 
-    @Synchronized
+    fun revisionToken(): Long = synchronized(lock) {
+        migrateLocal()
+        prefs.getLong(REVISION, 0L)
+    }
+
     fun merge(entries: Collection<ObservedEntryRecord>): List<ObservedEntryRecord> {
-        if (entries.isEmpty()) return snapshot()
-        val current = snapshot()
-        val merged = ObservedEntryCacheCodec.merge(current, entries)
-        persist(merged)
-        return merged
+        mergeVerified(entries)
+        return snapshot()
     }
 
-    /** Manager-owned authoritative inventory for one kind and user. */
-    @Synchronized
-    fun reconcileKind(kind: IntentKind, entries: List<ObservedEntryRecord>, userId: Int): Boolean {
-        if (userId !in 0..21474 || entries.size > ObservedEntryCacheCodec.MAX_ENTRIES) return false
-        if (entries.any { it.kind != kind.name || it.userId != userId || it.validatedOrNull() == null }) return false
-        if (kind == IntentKind.SHORTCUT_ITEM) return replaceLauncherSnapshot(userId, entries)
-        val updated = ObservedEntryCacheCodec.reconcileRemote(snapshot(), entries, setOf(kind), userId)
-        val encoded = ObservedEntryCacheCodec.encode(updated)
-        if (encoded.length > ObservedEntryCacheCodec.MAX_ENCODED_CHARS) return false
-        return prefs.edit().putString(KEY_ENTRIES, encoded)
-            .putBoolean("observed_authority_${kind.name}_$userId", true).commit()
-    }
-
-    /**
-     * Read the legacy aggregate snapshot plus independently persisted per-kind snapshots.
-     * Per-kind keys replace only their own authority surface, preventing one Xposed process from
-     * erasing another process' observation while remaining compatible with pre-segmentation data.
-     */
-    @Synchronized
-    fun synchronizeRemoteEncoded(
-        legacyEncoded: String?,
-        segmentedEncoded: Map<IntentKind, String?> = emptyMap(),
-        userId: Int = 0,
-    ): List<ObservedEntryRecord> {
-        var reconciled = snapshot()
-        if (legacyEncoded != null && userId == 0) {
-            reconciled = ObservedEntryCacheCodec.reconcileRemote(
-                reconciled,
-                ObservedEntryCacheCodec.decode(legacyEncoded),
-            )
+    fun mergeVerified(entries: Collection<ObservedEntryRecord>): Boolean = synchronized(lock) {
+        if (!migrateLocal()) return@synchronized false
+        val valid = entries.map { it.validatedOrNull() ?: return@synchronized false }
+        val updates = linkedMapOf<String, String>()
+        valid.groupBy { scope(IntentKind.valueOf(it.kind), it.userId) }.forEach { (key, records) ->
+            val watermark = prefs.getLong(TIME_PREFIX + key, 0)
+            val newer = ObservedCachePolicy.newerDeltas(records, watermark)
+            if (newer.isEmpty()) return@forEach
+            val merged = ObservedEntryCacheCodec.merge(ObservedEntryCacheCodec.decode(prefs.getString(key, null)), newer)
+            val encoded = ObservedEntryCacheCodec.encode(merged)
+            if (encoded.length > ObservedEntryCacheCodec.MAX_ENCODED_CHARS) return@synchronized false
+            if (prefs.getString(key, null) != encoded) updates[key] = encoded
         }
-        segmentedEncoded.forEach { (kind, encoded) ->
-            // A successfully published Launcher snapshot is authoritative. Older read-only
-            // LSPosed preference values must never erase the new provider-owned inventory.
-            if (kind == IntentKind.SHORTCUT_ITEM &&
-                prefs.getBoolean(LAUNCHER_AUTHORITY_PREFIX + userId, false)) return@forEach
-            if (prefs.getBoolean("observed_authority_${kind.name}_$userId", false)) return@forEach
-            if (encoded == null) return@forEach
-            val remote = ObservedEntryCacheCodec.decode(encoded)
-                .filter { it.kind == kind.name && it.userId == userId }
-            // Launcher process owns a complete Shortcut Host inventory, while
-            // older legacy aggregate observations stay delta-based.
-            reconciled = if (kind in REMOTE_AUTHORITY_SNAPSHOT_KINDS ||
-                kind == IntentKind.SHORTCUT_ITEM) {
-                ObservedEntryCacheCodec.reconcileRemote(reconciled, remote, setOf(kind), userId)
-            } else {
-                ObservedEntryCacheCodec.merge(reconciled, remote)
+        if (updates.isEmpty()) return@synchronized true
+        commit { updates.forEach { (key, value) -> putString(key, value) } }
+    }
+
+    fun reconcileKind(kind: IntentKind, entries: List<ObservedEntryRecord>, userId: Int,
+                      capturedAt: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+        if (!migrateLocal() || kind !in OBSERVABLE_ENTRY_KINDS || userId !in 0..21474 ||
+            capturedAt <= 0L || entries.size > ObservedEntryCacheCodec.MAX_ENTRIES) return@synchronized false
+        if (entries.any { it.kind != kind.name || it.userId != userId || it.validatedOrNull() == null }) return@synchronized false
+        val key = scope(kind, userId)
+        val previous = prefs.getLong(TIME_PREFIX + key, 0L)
+        if (ObservedCachePolicy.isOlderSnapshot(capturedAt, previous)) return@synchronized true // obsolete, terminal
+        val current = ObservedEntryCacheCodec.decode(prefs.getString(key, null))
+        // Observations arriving after the snapshot was taken must not be erased by it.
+        val merged = ObservedCachePolicy.replace(current, entries, capturedAt)
+        val encoded = ObservedEntryCacheCodec.encode(merged)
+        if (encoded.length > ObservedEntryCacheCodec.MAX_ENCODED_CHARS) return@synchronized false
+        if (previous == capturedAt && prefs.getString(key, null) == encoded) return@synchronized true
+        commit {
+            putString(key, encoded)
+            putLong(TIME_PREFIX + key, capturedAt)
+        }
+    }
+
+    fun replaceLauncherSnapshot(userId: Int, entries: List<ObservedEntryRecord>, capturedAt: Long = System.currentTimeMillis()): Boolean =
+        reconcileKind(IntentKind.SHORTCUT_ITEM, entries, userId, capturedAt)
+
+    fun needsRemoteMigration(userId: Int): Boolean = synchronized(lock) {
+        !prefs.getBoolean(REMOTE_MIGRATED + userId, false)
+    }
+
+    /** Import legacy remote observations once per user. Never replace a current local snapshot. */
+    fun synchronizeRemoteEncoded(legacyEncoded: String?, segmentedEncoded: Map<IntentKind, String?> = emptyMap(),
+                                 userId: Int = 0): List<ObservedEntryRecord> = synchronized(lock) {
+        if (!migrateLocal()) return@synchronized ObservedEntryCacheCodec.decode(prefs.getString(KEY_ENTRIES, null))
+        val marker = REMOTE_MIGRATED + userId
+        if (!prefs.getBoolean(marker, false)) {
+            val legacy = ObservedEntryCacheCodec.decode(legacyEncoded).filter { it.userId == userId } +
+                segmentedEncoded.flatMap { (kind, encoded) ->
+                    ObservedEntryCacheCodec.decode(encoded).filter { it.userId == userId && it.kind == kind.name }
+                }
+            val safe = legacy.filter {
+                prefs.getLong(TIME_PREFIX + scope(IntentKind.valueOf(it.kind), it.userId), 0L) == 0L &&
+                    !prefs.getBoolean("observed_authority_${it.kind}_${it.userId}", false) &&
+                    !(it.kind == IntentKind.SHORTCUT_ITEM.name &&
+                        prefs.getBoolean("launcher_authority_user_${it.userId}", false))
+            }
+            if (mergeVerified(safe)) prefs.edit().putBoolean(marker, true).commit()
+        }
+        snapshotLocked()
+    }
+
+    fun prune(validKeys: Set<String>) = synchronized(lock) {
+        if (validKeys.isEmpty() || !migrateLocal()) return@synchronized
+        val updates = linkedMapOf<String, String>()
+        prefs.all.forEach { (key, value) ->
+            if (key.startsWith(SCOPE_PREFIX) && value is String) {
+                val current = ObservedEntryCacheCodec.decode(value)
+                val kept = current.filter { it.key in validKeys }
+                if (kept.size != current.size) updates[key] = ObservedEntryCacheCodec.encode(kept)
             }
         }
-        persist(reconciled)
-        return reconciled
+        if (updates.isNotEmpty()) commit { updates.forEach { (key, value) -> putString(key, value) } }
+        Unit
     }
 
-    /**
-     * The manager is the only writer for launcher inventories. An empty list is accepted
-     * only after the trusted host confirms a completed query for this user.
-     * Commit both the inventory and its authority marker atomically.
-     */
-    @Synchronized
-    fun replaceLauncherSnapshot(userId: Int, entries: List<ObservedEntryRecord>): Boolean {
-        if (userId !in 0..21474 || entries.size > ObservedEntryCacheCodec.MAX_ENTRIES) return false
-        if (entries.any { it.kind != IntentKind.SHORTCUT_ITEM.name ||
-                it.userId != userId || it.validatedOrNull() == null }) return false
-        val updated = ObservedEntryCacheCodec.reconcileRemote(
-            snapshot(), entries, setOf(IntentKind.SHORTCUT_ITEM), userId
-        )
-        val encoded = ObservedEntryCacheCodec.encode(updated)
-        if (encoded.length > ObservedEntryCacheCodec.MAX_ENCODED_CHARS) return false
-        return prefs.edit().putString(KEY_ENTRIES, encoded)
-            .putBoolean(LAUNCHER_AUTHORITY_PREFIX + userId, true).commit()
-    }
+    private fun snapshotLocked(): List<ObservedEntryRecord> = prefs.all.asSequence()
+        .filter { (key, value) -> key.startsWith(SCOPE_PREFIX) && value is String }
+        .flatMap { (_, value) -> ObservedEntryCacheCodec.decode(value as String).asSequence() }
+        .sortedByDescending { it.observedAt }.toList()
 
-    @Synchronized
-    fun prune(validKeys: Set<String>) {
-        if (validKeys.isEmpty()) return
-        val current = snapshot()
-        val retained = current.filter { it.key in validKeys }
-        if (retained.size != current.size) persist(retained)
-    }
-
-    private fun persist(entries: Collection<ObservedEntryRecord>) {
-        val encoded = ObservedEntryCacheCodec.encode(entries)
-        if (encoded.length <= ObservedEntryCacheCodec.MAX_ENCODED_CHARS &&
-            prefs.getString(KEY_ENTRIES, null) != encoded
-        ) {
-            prefs.edit().putString(KEY_ENTRIES, encoded).apply()
+    private fun migrateLocal(): Boolean {
+        if (prefs.getBoolean(LOCAL_MIGRATED, false)) return true
+        val legacy = ObservedEntryCacheCodec.decode(prefs.getString(KEY_ENTRIES, null))
+        val groups = legacy.groupBy { scope(IntentKind.valueOf(it.kind), it.userId) }
+        return commit {
+            groups.forEach { (key, records) ->
+                if (!prefs.contains(key)) putString(key, ObservedEntryCacheCodec.encode(records))
+                val user = records.first().userId
+                val kind = records.first().kind
+                if ((kind == IntentKind.SHORTCUT_ITEM.name && prefs.getBoolean("launcher_authority_user_$user", false)) ||
+                    prefs.getBoolean("observed_authority_${kind}_$user", false)) {
+                    putLong(TIME_PREFIX + key, records.maxOf { it.observedAt })
+                }
+            }
+            putBoolean(LOCAL_MIGRATED, true)
         }
     }
 
+    private fun commit(block: SharedPreferences.Editor.() -> Unit): Boolean =
+        prefs.edit().apply(block).putLong(REVISION, prefs.getLong(REVISION, 0L) + 1L).commit()
+
     companion object {
-        /** Legacy aggregate key retained for upgrade compatibility. */
+        private val lock = Any()
         const val REMOTE_KEY = "observed_entries_v1"
         private const val REMOTE_KIND_PREFIX = "observed_entries_v2_kind_"
         private const val PREFS = "observed_entries_cache"
         private const val KEY_ENTRIES = "entries_v1"
-        private const val LAUNCHER_AUTHORITY_PREFIX = "launcher_authority_user_"
-
+        private const val LOCAL_MIGRATED = "scoped_migration_v1"
+        private const val REMOTE_MIGRATED = "remote_migration_v1_"
+        private const val SCOPE_PREFIX = "scope_v1_"
+        private const val TIME_PREFIX = "snapshot_time_"
+        private const val REVISION = "revision_v1"
+        private fun scope(kind: IntentKind, userId: Int) = "$SCOPE_PREFIX${userId}_${kind.name}"
         fun remoteKey(kind: IntentKind, userId: Int = 0): String =
             REMOTE_KIND_PREFIX + kind.name + if (userId == 0) "" else "_user_$userId"
-
         fun isRemoteKey(key: String?): Boolean =
             key == REMOTE_KEY || key?.startsWith(REMOTE_KIND_PREFIX) == true
     }
 }
-

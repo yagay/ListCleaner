@@ -2,176 +2,63 @@ package com.yagay.ListCleaner.xposed
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.os.Bundle
-import com.yagay.ListCleaner.runtime.HookCaptureMailbox
-import com.yagay.ListCleaner.data.ObservedEntryCache
 import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.ObservedEntryCacheCodec
 import com.yagay.ListCleaner.domain.ObservedEntryRecord
+import com.yagay.ListCleaner.domain.OBSERVABLE_ENTRY_KINDS
 import com.yagay.ListCleaner.domain.RuntimeCaptureContract
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import com.yagay.ListCleaner.runtime.HookCaptureMailbox
 
-/**
- * Persists runtime-observed entries via RemotePreferences when writable, or falls back to
- * the existing authenticated pull-only mailbox when RemotePreferences is read-only.
+/** Compatibility facade for existing adapters. RemotePreferences is never written.
+ * True means queued in the local capture worker, NOT persisted by the manager.
  */
 internal class RemoteObservedEntryPersistence(
-    private val preferences: SharedPreferences,
+    @Suppress("UNUSED_PARAMETER") preferences: SharedPreferences,
     private val record: (String) -> Unit,
     private val contextProvider: () -> Context? = ::defaultAppContext,
 ) {
-    @Volatile
-    private var remotePrefsReadOnly = false
-    private val lastPublishedByScope = ConcurrentHashMap<String, String>()
-    private val failureLimiter = HookDiagnosticRateLimiter(maxEventsPerWindow = 4, windowMillis = 60_000L, limitAll = true)
-    private val executor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "ListCleaner-ObservedCache").apply { isDaemon = true }
-    }
+    private val logger = HookLogger(record)
 
-    /**
-     * Delta-style observations are isolated by kind so independent Xposed processes never race on
-     * one aggregate JSON value. The read/merge/write cycle is now scoped to one logical surface.
-     */
     fun merge(entries: Collection<ObservedEntryRecord>): Boolean {
         if (entries.isEmpty()) return true
-        val grouped = entries.mapNotNull { candidate ->
-            val validated = candidate.validatedOrNull() ?: return@mapNotNull null
-            val kind = runCatching { IntentKind.valueOf(validated.kind) }.getOrNull()
-                ?: return@mapNotNull null
-            (kind to validated.userId) to validated
+        val grouped = entries.mapNotNull { entry ->
+            val valid = entry.validatedOrNull() ?: return@mapNotNull null
+            val kind = runCatching { IntentKind.valueOf(valid.kind) }.getOrNull() ?: return@mapNotNull null
+            (kind to valid.userId) to valid
         }.groupBy({ it.first }, { it.second })
-        return grouped.all { (scope, values) ->
-            val (kind, userId) = scope
-            val key = ObservedEntryCache.remoteKey(kind, userId)
-            if (remotePrefsReadOnly) {
-                publishMergeViaProvider(kind, userId, values)
-                true
-            } else {
-                update(key, kind, userId, values) { previous ->
-                    ObservedEntryCacheCodec.merge(previous, values)
-                }
-            }
+        var allQueued = grouped.isNotEmpty()
+        grouped.forEach { (scope, values) ->
+            if (!enqueue(scope.first, scope.second, values, RuntimeCaptureContract.OP_MERGE)) allQueued = false
         }
+        return allQueued
     }
 
-    /**
-     * Replace one authority surface without reading or rewriting other kinds. Empty snapshots are
-     * meaningful and therefore still write an encoded empty list for this kind.
-     */
     fun replaceKind(kind: IntentKind, entries: Collection<ObservedEntryRecord>, userId: Int = 0): Boolean {
-        val scoped = entries.mapNotNull(ObservedEntryRecord::validatedOrNull)
-            .filter { it.kind == kind.name && it.userId == userId }
-        val encoded = ObservedEntryCacheCodec.encode(scoped)
-        if (encoded.length > ObservedEntryCacheCodec.MAX_ENCODED_CHARS) return false
-        val scopeKey = "${kind.name}:$userId"
-        if (!remotePrefsReadOnly && lastPublishedByScope[scopeKey] == encoded) return true
+        if (kind !in OBSERVABLE_ENTRY_KINDS || userId !in 0..21474 ||
+            entries.size > ObservedEntryCacheCodec.MAX_ENTRIES) return false
+        val scoped = entries.map { entry ->
+            entry.validatedOrNull()?.takeIf { it.kind == kind.name && it.userId == userId }
+                ?: return false
+        }
+        return enqueue(kind, userId, scoped, RuntimeCaptureContract.OP_REPLACE_KIND)
+    }
 
-        if (!remotePrefsReadOnly) {
-            val writeResult = runCatching {
-                preferences.edit()
-                    .putString(ObservedEntryCache.remoteKey(kind, userId), encoded)
-                    .commit()
-            }
-            if (writeResult.isSuccess) {
-                if (writeResult.getOrDefault(false)) {
-                    lastPublishedByScope[scopeKey] = encoded
-                    return true
-                }
-            } else {
-                val error = writeResult.exceptionOrNull()
-                if (error is UnsupportedOperationException) {
-                    remotePrefsReadOnly = true
-                } else if (error != null) {
-                    recordFailure("OBSERVED_CACHE_WRITE_FAILED kind=${kind.name} error=${error.javaClass.name}")
-                    return false
-                }
+    private fun enqueue(kind: IntentKind, userId: Int, records: List<ObservedEntryRecord>, op: String): Boolean {
+        val capturedAt = System.currentTimeMillis()
+        val work: () -> Unit = {
+            val ctx = contextProvider()?.let { it.applicationContext ?: it }
+            if (ctx == null || !HookCaptureMailbox.storeObserved(ctx, kind, userId, op, capturedAt, records)) {
+                failure("OBSERVED_CACHE_QUEUE_FAILED kind=$kind user=$userId")
             }
         }
-        publishReplaceViaProvider(kind, userId, encoded, scopeKey)
-        return true
+        val queued = if (op == RuntimeCaptureContract.OP_REPLACE_KIND)
+            HookTaskScheduler.captureLatest("observed/$kind/$userId", work)
+        else HookTaskScheduler.capture(work)
+        if (!queued) failure("OBSERVED_CACHE_QUEUE_FULL kind=$kind user=$userId")
+        return queued
     }
 
-    @Synchronized
-    private fun update(
-        key: String,
-        kind: IntentKind,
-        userId: Int,
-        delta: List<ObservedEntryRecord>,
-        transform: (List<ObservedEntryRecord>) -> List<ObservedEntryRecord>,
-    ): Boolean {
-        val writeResult = runCatching {
-            val previousEncoded = preferences.getString(key, null)
-            val previous = ObservedEntryCacheCodec.decode(previousEncoded)
-            val encoded = ObservedEntryCacheCodec.encode(transform(previous))
-            if (encoded == previousEncoded) return@runCatching true
-            check(encoded.length <= ObservedEntryCacheCodec.MAX_ENCODED_CHARS)
-            preferences.edit().putString(key, encoded).commit()
-        }
-        if (writeResult.isSuccess) return writeResult.getOrDefault(false)
-        val error = writeResult.exceptionOrNull()
-        if (error is UnsupportedOperationException) {
-            remotePrefsReadOnly = true
-            publishMergeViaProvider(kind, userId, delta)
-            return true
-        }
-        if (error != null) {
-            recordFailure("OBSERVED_CACHE_WRITE_FAILED key=$key error=${error.javaClass.name}")
-        }
-        return false
-    }
-
-    private fun publishReplaceViaProvider(
-        kind: IntentKind,
-        userId: Int,
-        encoded: String,
-        scopeKey: String,
-    ) {
-        if (encoded.length > RuntimeCaptureContract.MAX_IPC_CHARS) return
-        executor.execute {
-            if (sendToProvider(RuntimeCaptureContract.OP_REPLACE_KIND, kind, userId, encoded)) {
-                lastPublishedByScope[scopeKey] = encoded
-            }
-        }
-    }
-
-    private fun publishMergeViaProvider(
-        kind: IntentKind,
-        userId: Int,
-        entries: List<ObservedEntryRecord>,
-    ) {
-        val encoded = ObservedEntryCacheCodec.encode(entries)
-        if (encoded.isBlank() || encoded.length > RuntimeCaptureContract.MAX_IPC_CHARS) return
-        val digestKey = "merge:${kind.name}:$userId"
-        val signature = entries.joinToString("|") { it.key }
-        if (!remotePrefsReadOnly && lastPublishedByScope[digestKey] == signature) return
-        executor.execute {
-            if (sendToProvider(RuntimeCaptureContract.OP_MERGE, kind, userId, encoded)) {
-                lastPublishedByScope[digestKey] = signature
-            }
-        }
-    }
-
-    // Queue in the existing bounded, pull-only mailbox; never acquire a provider or wake the manager.
-    private fun sendToProvider(op: String, kind: IntentKind, userId: Int, encoded: String): Boolean {
-        val ctx = contextProvider()?.let { it.applicationContext ?: it } ?: return false
-        return runCatching {
-            val extras = Bundle().apply {
-                putString(RuntimeCaptureContract.KEY_OBSERVED_OP, op)
-                putString(RuntimeCaptureContract.KEY_OBSERVED_KIND, kind.name)
-                putInt(RuntimeCaptureContract.KEY_OBSERVED_USER, userId)
-                putString(RuntimeCaptureContract.KEY_OBSERVED_ENTRIES, encoded)
-            }
-            val key = if (op == RuntimeCaptureContract.OP_REPLACE_KIND) "observed/$op/$kind/$userId"
-                else "observed/$op/$kind/$userId/${encoded.hashCode()}"
-            HookCaptureMailbox.store(ctx, key, RuntimeCaptureContract.METHOD_PUBLISH_OBSERVED, extras, encoded.length)
-        }.onFailure { recordFailure("OBSERVED_CACHE_WRITE_FAILED kind=${kind.name} error=${it.javaClass.name}") }
-            .getOrDefault(false)
-    }
-
-    private fun recordFailure(message: String) {
-        if (failureLimiter.allow(message)) record(message)
-    }
+    private fun failure(message: String) = logger.failure { message }
 
     private companion object {
         fun defaultAppContext(): Context? = runCatching {
@@ -187,4 +74,3 @@ internal class RemoteObservedEntryPersistence(
         }.getOrNull()
     }
 }
-

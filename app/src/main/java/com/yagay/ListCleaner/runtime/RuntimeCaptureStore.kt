@@ -9,6 +9,7 @@ import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshot
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshotCodec
 import com.yagay.ListCleaner.domain.ObservedEntrySnapshot
+import com.yagay.ListCleaner.domain.PickerRuntimeSnapshotCodec
 import com.yagay.ListCleaner.domain.OBSERVABLE_ENTRY_KINDS
 import com.yagay.ListCleaner.domain.ObservedEntryCacheCodec
 import com.yagay.ListCleaner.data.ObservedEntryCache
@@ -28,6 +29,8 @@ internal class RuntimeCaptureStore {
 
     @Synchronized
     internal fun accept(ctx: android.content.Context, callingUid: Int, method: String, extras: Bundle?): Bundle? {
+        if (method == RuntimeCaptureContract.METHOD_PUBLISH_PICKER)
+            return acceptPicker(ctx, callingUid, extras)
         if (method == RuntimeCaptureContract.METHOD_PUBLISH_OBSERVED)
             return acceptObserved(ctx, callingUid, extras)
         if (method == RuntimeCaptureContract.METHOD_PUBLISH_SHORTCUTS)
@@ -93,25 +96,52 @@ internal class RuntimeCaptureStore {
         val kind = extras.getString(RuntimeCaptureContract.KEY_OBSERVED_KIND)?.let { name ->
             OBSERVABLE_ENTRY_KINDS.firstOrNull { it.name == name }
         } ?: return null
+        if (kind == IntentKind.SHORTCUT_ITEM && op == RuntimeCaptureContract.OP_REPLACE_KIND) return null
         val user = extras.getInt(RuntimeCaptureContract.KEY_OBSERVED_USER, -1)
         if (user !in 0..21474 || (uid != Process.SYSTEM_UID && user != AndroidUid.userId(uid))) return null
+        val capturedAt = extras.getLong(RuntimeCaptureContract.KEY_OBSERVED_AT, 0L)
+        if (System.currentTimeMillis() - capturedAt !in -60_000L..86_400_000L) return null
         val encoded = extras.getString(RuntimeCaptureContract.KEY_OBSERVED_ENTRIES)
-            ?.takeIf { it.isNotBlank() && it.length <= RuntimeCaptureContract.MAX_IPC_CHARS } ?: return null
+            ?.takeIf { it.isNotBlank() && it.length <= RuntimeCaptureContract.MAX_OBSERVED_IPC_CHARS } ?: return null
         val payload = runCatching { Json.decodeFromString(ObservedEntrySnapshot.serializer(), encoded) }.getOrNull()
             ?: return null
         if (payload.version != 1 || payload.entries.size > ObservedEntryCacheCodec.MAX_ENTRIES ||
             payload.entries.any { it.kind != kind.name || it.userId != user || it.validatedOrNull() == null }) return null
+        if (payload.entries.any { it.observedAt > capturedAt + 60_000L }) return null
         val cache = ObservedEntryCache(ctx)
+        val before = cache.revisionToken()
         val saved = when (op) {
             RuntimeCaptureContract.OP_REPLACE_KIND -> {
                 if (kind == IntentKind.SHORTCUT_ITEM) return null
-                cache.reconcileKind(kind, payload.entries, user)
+                cache.reconcileKind(kind, payload.entries, user, capturedAt)
             }
-            RuntimeCaptureContract.OP_MERGE -> { cache.merge(payload.entries); true }
+            RuntimeCaptureContract.OP_MERGE -> cache.mergeVerified(payload.entries)
             else -> return null
         }
-        if (saved) (ctx.applicationContext as? ListCleanerApp)?.invalidateCatalogIfInitialized()
-        return Bundle().apply { putBoolean("accepted", saved) }
+        if (saved && cache.revisionToken() != before)
+            (ctx.applicationContext as? ListCleanerApp)?.invalidateCatalogIfInitialized()
+        return Bundle().apply { putBoolean("accepted", saved); putBoolean("retry", !saved) }
+    }
+
+    private fun acceptPicker(ctx: android.content.Context, uid: Int, extras: Bundle?): Bundle? {
+        if (!listOf("com.android.documentsui", "com.google.android.documentsui").any {
+                trustedSystemPackage(ctx, uid, it)
+            }) return null
+        val encoded = extras?.getString(RuntimeCaptureContract.KEY_PICKER) ?: return null
+        val snapshot = PickerRuntimeSnapshotCodec.decode(encoded) ?: return null
+        if (snapshot.userId != AndroidUid.userId(uid) ||
+            System.currentTimeMillis() - snapshot.capturedAt !in 0L..120_000L) return null
+        val prefs = ctx.getSharedPreferences(RuntimeCaptureContract.PICKER_PREFS, android.content.Context.MODE_PRIVATE)
+        val keys = listOf(PickerRuntimeSnapshotCodec.REMOTE_KEY,
+            PickerRuntimeSnapshotCodec.keyForRequest(snapshot.requestKind)).distinct()
+        val editor = prefs.edit()
+        keys.forEach { key ->
+            val scoped = "$key/${snapshot.userId}"
+            val old = PickerRuntimeSnapshotCodec.decode(prefs.getString(scoped, null))
+            if (old == null || snapshot.capturedAt >= old.capturedAt) editor.putString(scoped, encoded)
+        }
+        val saved = editor.commit()
+        return Bundle().apply { putBoolean("accepted", saved); putBoolean("retry", !saved) }
     }
 
     /**
@@ -134,11 +164,14 @@ internal class RuntimeCaptureStore {
         if (payload.version != 1 || payload.entries.size > ObservedEntryCacheCodec.MAX_ENTRIES ||
             payload.entries.any { it.kind != IntentKind.SHORTCUT_ITEM.name ||
                 it.userId != user || it.validatedOrNull() == null }) return null
-        val saved = ObservedEntryCache(ctx).replaceLauncherSnapshot(user, payload.entries)
+        val capturedAt = extras.getLong(RuntimeCaptureContract.KEY_SHORTCUT_CAPTURED_AT,
+            payload.entries.maxOfOrNull { it.observedAt } ?: System.currentTimeMillis())
+        if (System.currentTimeMillis() - capturedAt !in -60_000L..600_000L) return null
+        val saved = ObservedEntryCache(ctx).replaceLauncherSnapshot(user, payload.entries, capturedAt)
         // Invalidate only after the manager has accepted the complete snapshot, so
         // the currently displayed space refreshes without a manual rescan.
         if (saved) (ctx.applicationContext as? ListCleanerApp)?.invalidateCatalogIfInitialized()
-        return Bundle().apply { putBoolean("accepted", saved) }
+        return Bundle().apply { putBoolean("accepted", saved); putBoolean("retry", !saved) }
     }
 
     private fun trustedSystemPackage(ctx: android.content.Context, uid: Int, packageName: String): Boolean {
@@ -147,7 +180,7 @@ internal class RuntimeCaptureStore {
         return runCatching {
             @Suppress("DEPRECATION")
             val info = pm.getApplicationInfo(packageName, 0)
-            info.uid == uid && info.flags and ApplicationInfo.FLAG_SYSTEM != 0
+            AndroidUid.appId(info.uid) == AndroidUid.appId(uid) && info.flags and ApplicationInfo.FLAG_SYSTEM != 0
         }.getOrDefault(false)
     }
 
@@ -159,7 +192,7 @@ internal class RuntimeCaptureStore {
             if (pkg !in TRUSTED_PROCESS_PACKAGES) return@any false
             runCatching {
                 val info = pm.getApplicationInfo(pkg, 0)
-                info.uid == uid && (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                AndroidUid.appId(info.uid) == AndroidUid.appId(uid) && (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             }.getOrDefault(false)
         }
     }

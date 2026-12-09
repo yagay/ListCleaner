@@ -12,6 +12,12 @@ object RuntimeCaptureContract {
     const val KEY_OBSERVED_KIND = "observed_kind"
     const val KEY_OBSERVED_USER = "observed_user"
     const val KEY_OBSERVED_ENTRIES = "observed_entries"
+    const val KEY_OBSERVED_AT = "observed_at"
+    const val MAX_OBSERVED_IPC_CHARS = 350_000
+    const val METHOD_PUBLISH_PICKER = "publish_picker_v1"
+    const val KEY_PICKER = "picker_snapshot"
+    const val PICKER_PREFS = "picker_runtime_local_v1"
+    const val KEY_SHORTCUT_CAPTURED_AT = "shortcut_captured_at"
     const val OP_REPLACE_KIND = "replace_kind"
     const val OP_MERGE = "merge"
     /** Dedicated write-only Launcher snapshot; no remote rule/config edits. */

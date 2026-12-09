@@ -25,7 +25,6 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 
 /** Filters and orders recognized third-party Document Roots in DocumentsUI without changing providers,
  * system rows, separators, cross-profile slots, or the underlying files. The final sidebar
@@ -38,9 +37,6 @@ class DocumentsUiRootsModule : XposedModule() {
     @Volatile private var finalSidebarInstalled = false
     private val seen = ConcurrentHashMap<String, String>()
     private val providers = ConcurrentHashMap<String, ProviderInfo>()
-    private val worker = Executors.newSingleThreadExecutor { job ->
-        Thread(job, "ListCleaner-DocsUI").apply { isDaemon = true }
-    }
     private val preferences by lazy(LazyThreadSafetyMode.PUBLICATION) {
         getRemotePreferences(RuleRepository.REMOTE_PREFS)
     }
@@ -66,7 +62,7 @@ class DocumentsUiRootsModule : XposedModule() {
         LOADER_CLASSES.forEach { className ->
             val klass = runCatching { Class.forName(className, false, param.classLoader) }
                 .getOrNull() ?: return@forEach
-            ReflectionAccess.hierarchyMethods(klass)
+            HookDiscoveryEngine.methods(klass)
                 .filter { it.name == "loadInBackground" && !Modifier.isStatic(it.modifiers) &&
                     it.parameterCount == 0 &&
                     java.util.Collection::class.java.isAssignableFrom(it.returnType) }
@@ -92,7 +88,7 @@ class DocumentsUiRootsModule : XposedModule() {
                 record("CACHE_CLASS_MISSING name=$className")
                 return@forEach
             }
-            ReflectionAccess.hierarchyMethods(klass)
+            HookDiscoveryEngine.methods(klass)
                 .filter {
                     it.name in ROOT_METHODS && !Modifier.isStatic(it.modifiers) &&
                         java.util.Collection::class.java.isAssignableFrom(it.returnType)
@@ -123,7 +119,7 @@ class DocumentsUiRootsModule : XposedModule() {
                 val klass = runCatching {
                     Class.forName(className, false, param.classLoader)
                 }.getOrNull() ?: return@forEach
-                ReflectionAccess.hierarchyMethods(klass)
+                HookDiscoveryEngine.methods(klass)
                     .asSequence()
                     .filter { method ->
                         method.name.contains("root", ignoreCase = true) ||
@@ -142,7 +138,7 @@ class DocumentsUiRootsModule : XposedModule() {
             Class.forName("com.android.documentsui.sidebar.RootsFragment", false, loader)
         }.getOrNull() ?: return 0
         var count = 0
-        ReflectionAccess.hierarchyMethods(clazz).filter {
+        HookDiscoveryEngine.methods(clazz).filter {
             it.name == "sortLoadResult" && List::class.java.isAssignableFrom(it.returnType)
         }.forEach { method ->
             val key = method.toGenericString()
@@ -277,10 +273,8 @@ class DocumentsUiRootsModule : XposedModule() {
                     )
                 }
             }
-            if (observations.isNotEmpty()) worker.execute {
-                if (persistence.merge(observations)) {
-                    record("AUTHORITY_OBSERVED kind=DOCUMENT_ROOT count=" + observations.size)
-                }
+            if (observations.isNotEmpty() && persistence.merge(observations)) {
+                diagnosticLogger.debug { "AUTHORITY_OBSERVED kind=DOCUMENT_ROOT queued=" + observations.size }
             }
             // Shared inventories stay intact; only presentation queries apply rules.
             if (!(isMatching || fromSidebar)) return@runCatching original
@@ -430,30 +424,19 @@ class DocumentsUiRootsModule : XposedModule() {
         )
         val encoded = PickerRuntimeSnapshotCodec.encode(snapshot)
         if (encoded.isEmpty() || encoded.length > PickerRuntimeSnapshotCodec.MAX_CHARS) return
-        worker.execute {
-            runCatching {
-                preferences.edit().apply {
-                    putString(PickerRuntimeSnapshotCodec.REMOTE_KEY, encoded)
-                    if (request.kind != "UNKNOWN") {
-                        putString(PickerRuntimeSnapshotCodec.keyForRequest(request.kind), encoded)
-                    }
-                }.commit()
-            }.onSuccess { saved ->
-                if (saved) record(
-                    "PICKER_MATCHING_ROOTS kind=" + request.kind +
-                        " captured=" + entries.size +
-                        " apps=" + sidebarApps.size + " visible=" + totalVisibleItems +
-                        " source=" + source +
-                        " action=" + (request.value?.toString() ?: "missing") +
-                        " state=" + request.stateType +
-                        " constants=" + request.candidates
-                )
-            }.onFailure {
-                if (it !is UnsupportedOperationException) {
-                    record("PICKER_SNAPSHOT_FAILED error=" + it.javaClass.name)
-                }
+        val app = context.applicationContext ?: context
+        val queued = HookTaskScheduler.captureLatest("picker/${snapshot.userId}/${request.kind}") {
+            val payload = android.os.Bundle().apply {
+                putString(com.yagay.ListCleaner.domain.RuntimeCaptureContract.KEY_PICKER, encoded)
             }
+            val cached = com.yagay.ListCleaner.runtime.HookCaptureMailbox.store(
+                app, "picker/${snapshot.userId}/${request.kind}",
+                com.yagay.ListCleaner.domain.RuntimeCaptureContract.METHOD_PUBLISH_PICKER, payload, encoded.length
+            )
+            if (cached) diagnosticLogger.debug { "PICKER_MATCHING_ROOTS kind=${request.kind} captured=${entries.size} source=$source" }
+            if (!cached) diagnosticLogger.failure { "PICKER_SNAPSHOT_QUEUE_FAILED" }
         }
+        if (!queued) diagnosticLogger.failure { "PICKER_SNAPSHOT_QUEUE_FULL" }
     }
 
     private fun findEntry(root: Any, context: Context): RootEntry? {
@@ -480,6 +463,8 @@ class DocumentsUiRootsModule : XposedModule() {
         Class.forName("android.app.ActivityThread")
             .getDeclaredMethod("currentApplication").invoke(null) as? Context
     }.getOrNull()
+
+    private val diagnosticLogger = HookLogger(::record)
 
     private fun record(message: String) {
         val text = "pid=" + Process.myPid() + " process=" + processName + " " + message

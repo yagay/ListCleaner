@@ -325,11 +325,7 @@ internal object SystemEntryProbe {
         context: Context, kind: IntentKind? = null,
     ): PickerRuntimeSnapshot? =
         runCatching {
-            val application = context.applicationContext as? ListCleanerApp
-                ?: return@runCatching null
-            val preferences = application.currentSession()?.service
-                ?.getRemotePreferences(RuleRepository.REMOTE_PREFS)
-                ?: return@runCatching null
+            val user = AndroidUid.userId(Process.myUid())
             val key = kind?.takeIf { candidate -> candidate in setOf(
                 IntentKind.GET_CONTENT, IntentKind.OPEN_DOCUMENT,
                 IntentKind.CREATE_DOCUMENT, IntentKind.DOCUMENT_ROOT
@@ -337,9 +333,14 @@ internal object SystemEntryProbe {
                 ?: PickerRuntimeSnapshotCodec.REMOTE_KEY
             // Per-action slots are authoritative for Open/Save. Never fall back
             // to a different action's generic snapshot and present it as history.
-            val encoded = preferences.getString(key, null)
-            val snapshot = PickerRuntimeSnapshotCodec.decode(encoded) ?: return@runCatching null
-            if (snapshot.userId != AndroidUid.userId(Process.myUid())) null else snapshot
+            val local = context.getSharedPreferences(
+                com.yagay.ListCleaner.domain.RuntimeCaptureContract.PICKER_PREFS, Context.MODE_PRIVATE)
+            val snapshot = PickerRuntimeSnapshotCodec.decode(local.getString("$key/$user", null))
+            if (snapshot?.userId == user) return@runCatching snapshot
+            // Read old snapshots only for upgrade compatibility, never write them from Hooks.
+            val application = context.applicationContext as? ListCleanerApp ?: return@runCatching null
+            val old = application.currentSession()?.service?.getRemotePreferences(RuleRepository.REMOTE_PREFS)
+            PickerRuntimeSnapshotCodec.decode(old?.getString(key, null))?.takeIf { it.userId == user }
         }.getOrNull()
 
     private fun previouslyObservedDocumentRoots(context: Context): List<ObservedPickerRoot> =

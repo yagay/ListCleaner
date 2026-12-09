@@ -15,7 +15,11 @@ import android.os.SystemClock
 import android.util.Log
 import com.yagay.ListCleaner.domain.RuntimeProtocol
 import java.util.UUID
-import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import com.yagay.ListCleaner.domain.IntentKind
+import com.yagay.ListCleaner.domain.ObservedEntryCacheCodec
+import com.yagay.ListCleaner.domain.ObservedEntryRecord
+import com.yagay.ListCleaner.xposed.HookTaskScheduler
 import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 
 /**
@@ -52,7 +56,7 @@ private object CaptureWire {
         try {
             parcel.writeInterfaceToken(DESCRIPTOR)
             write(parcel)
-            target.transact(CODE, parcel, response, 0) && response.readInt() == 1
+            parcel.dataSize() <= 800_000 && target.transact(CODE, parcel, response, 0) && response.readInt() == 1
         } finally {
             parcel.recycle()
             response.recycle()
@@ -81,17 +85,23 @@ internal object HookCaptureMailbox {
     private var sequence = 0L
     private var lastRequest = -3_000L
     private var lastSession = ""
-    private var offeredSequence = 0L
-    private val delivery = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "ListCleaner-CaptureDelivery").apply { isDaemon = true }
-    }
+    private val acknowledged = mutableMapOf<String, Long>()
+
     private var offerInFlight = false
     private var offerCreated = 0L
 
     @Synchronized
-    private fun completeOffer(session: String, last: Long, success: Boolean) {
+    private fun completeOffer(session: String, delivered: Map<String, Long>) {
         if (session != lastSession) return
-        if (success) offeredSequence = maxOf(offeredSequence, last)
+        delivered.forEach { (key, seq) ->
+            acknowledged[key] = maxOf(acknowledged[key] ?: 0L, seq)
+            // Persistent observations are consumed only after a terminal manager response.
+            val item = items[key]
+            if (item?.sequence == seq && item.method == RuntimeCaptureContract.METHOD_PUBLISH_OBSERVED) {
+                items.remove(key)
+                acknowledged.remove(key)
+            }
+        }
         offerInFlight = false
     }
 
@@ -123,25 +133,56 @@ internal object HookCaptureMailbox {
     fun store(context: Context, key: String, method: String, payload: Bundle, chars: Int): Boolean {
         if (chars !in 1..CaptureWire.MAX_CHARS) return false
         register(context)
+        if (!registered) return false
         val now = SystemClock.elapsedRealtime()
         items.remove(key)
         items[key] = Item(method, Bundle(payload), chars, now, ++sequence)
         trim(now)
-        return true
+        return key in items
+    }
+
+    /** Coalesce deltas by scope; complete snapshots never silently truncate. */
+    @Synchronized
+    fun storeObserved(context: Context, kind: IntentKind, userId: Int, op: String,
+                      capturedAt: Long, records: List<ObservedEntryRecord>): Boolean {
+        val contract = RuntimeCaptureContract
+        val key = "observed/$op/$kind/$userId"
+        val previous = items[key]
+        if (op == contract.OP_REPLACE_KIND &&
+            (previous?.payload?.getLong(contract.KEY_OBSERVED_AT, 0L) ?: 0L) > capturedAt) return true
+        val data = if (op == contract.OP_MERGE) {
+            val prior = ObservedEntryCacheCodec.decode(previous?.payload?.getString(contract.KEY_OBSERVED_ENTRIES))
+            ObservedEntryCacheCodec.merge(prior, records)
+        } else records
+        val encoded = ObservedEntryCacheCodec.encode(data)
+        if (encoded.length > contract.MAX_OBSERVED_IPC_CHARS) return false
+        val extras = Bundle().apply {
+            putString(contract.KEY_OBSERVED_OP, op)
+            putString(contract.KEY_OBSERVED_KIND, kind.name)
+            putInt(contract.KEY_OBSERVED_USER, userId)
+            putLong(contract.KEY_OBSERVED_AT, capturedAt)
+            putString(contract.KEY_OBSERVED_ENTRIES, encoded)
+        }
+        return store(context, key, contract.METHOD_PUBLISH_OBSERVED, extras, encoded.length)
     }
 
     private fun trim(now: Long) {
         items.entries.removeAll { entry ->
             val lifetime = when (entry.value.method) {
                 RuntimeCaptureContract.METHOD_PUBLISH_SHORTCUTS -> 600_000L
+                RuntimeCaptureContract.METHOD_PUBLISH_OBSERVED -> 86_400_000L
                 RuntimeCaptureContract.METHOD_PUBLISH_NOTIFICATION_HISTORY -> Long.MAX_VALUE
                 else -> CaptureWire.MAX_AGE
             }
             now - entry.value.time > lifetime
         }
+        acknowledged.keys.retainAll(items.keys)
         var chars = items.values.sumOf { it.chars }
         while (items.size > CaptureWire.MAX_ITEMS || chars > CaptureWire.MAX_CHARS) {
-            val first = items.entries.firstOrNull() ?: break
+            val first = items.entries.firstOrNull {
+                it.value.method != RuntimeCaptureContract.METHOD_PUBLISH_OBSERVED &&
+                    it.value.method != RuntimeCaptureContract.METHOD_PUBLISH_NOTIFICATION_HISTORY
+            } ?: items.entries.firstOrNull() ?: break
             chars -= first.value.chars
             items.remove(first.key)
         }
@@ -155,12 +196,13 @@ internal object HookCaptureMailbox {
         trim(now)
         if (lastSession != session) {
             lastSession = session
-            offeredSequence = 0L
+            acknowledged.clear()
             offerInFlight = false
         }
         if (offerInFlight && now - offerCreated < 10_000L) return
-        val snapshot = items.values.filter { it.sequence > offeredSequence }
+        val snapshot = items.filter { (key, item) -> (acknowledged[key] ?: 0L) < item.sequence }
         if (snapshot.isEmpty() && requestListener == null) return
+        val claimed = AtomicBoolean(false)
         val offer = object : Binder() {
             override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
                 if (code != CaptureWire.CODE) return super.onTransact(code, data, reply, flags)
@@ -173,22 +215,24 @@ internal object HookCaptureMailbox {
                     }
                     val sink = data.readStrongBinder() ?: return@runCatching false
                     if (SystemClock.elapsedRealtime() - now > 10_000L) return@runCatching false
-                    delivery.execute {
-                        runCatching { requestListener?.invoke() }
-                        var success = true
-                        snapshot.forEach { item ->
-                            // One synchronous payload at a time on this worker, not a framework
-                            // Binder thread. Prevent flooding the recipient's transaction buffer.
-                            val delivered = CaptureWire.deliver(sink) { p ->
-                                p.writeString(session)
-                                p.writeString(item.method)
-                                p.writeBundle(item.payload)
+                    if (!claimed.compareAndSet(false, true)) return@runCatching false
+                    val queued = HookTaskScheduler.scan {
+                        val delivered = linkedMapOf<String, Long>()
+                        try {
+                            runCatching { requestListener?.invoke() }
+                            snapshot.forEach { (key, item) ->
+                                if (CaptureWire.deliver(sink) { p ->
+                                    p.writeString(session)
+                                    p.writeString(item.method)
+                                    p.writeBundle(item.payload)
+                                }) delivered[key] = item.sequence
                             }
-                            if (!delivered) success = false
+                        } finally {
+                            completeOffer(session, delivered)
                         }
-                        completeOffer(session, snapshot.maxOfOrNull { it.sequence } ?: 0L, success)
                     }
-                    true
+                    if (!queued) completeOffer(session, emptyMap())
+                    queued
                 }.getOrDefault(false)
             }
         }
@@ -228,8 +272,10 @@ internal object ManagerCaptureInbox {
                 val payload = data.readBundle(javaClass.classLoader) ?: return@runCatching false
                 // A rejected/stale capture is terminal, not a transport failure.
                 // Do not block newer observations behind an invalid older item.
-                val stored = store.accept(ctx, uid, method, payload)?.getBoolean("accepted", false) == true
-                if (!stored) Log.d("ListCleaner.Capture", "CAPTURE_DISCARDED method=$method")
+                val result = store.accept(ctx, uid, method, payload)
+                if (result?.getBoolean("retry", false) == true) return@runCatching false
+                if (result?.getBoolean("accepted", false) != true)
+                    Log.d("ListCleaner.Capture", "CAPTURE_DISCARDED method=$method")
                 true
             }.onFailure { Log.w("ListCleaner.Capture", "INBOX_REJECTED", it) }.getOrDefault(false)
             reply?.writeInt(if (accepted) 1 else 0)
@@ -270,8 +316,11 @@ internal object ManagerCaptureInbox {
     }
 
     fun holdForPreview(value: Context) {
-        if (context == null) start(value)
         previewUntil = SystemClock.elapsedRealtime() + CaptureWire.MAX_AGE
+        if (context == null) {
+            start(value)
+            foreground = false
+        }
     }
 
     fun stop() {

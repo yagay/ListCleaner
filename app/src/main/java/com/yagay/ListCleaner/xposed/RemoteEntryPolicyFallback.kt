@@ -52,6 +52,7 @@ internal class RemoteEntryPolicyFallback(
             val encoded = preferences.getString(RuleRepository.KEY_CONFIG, null)
             if (encoded == null) {
                 values = mapOf(0 to Snapshot())
+                if (!RuntimeComponentPolicy.snapshot().authoritative) RuntimeDiagnosticState.enabled = false
                 record("POLICY_CLEARED reason=$reason source=config_missing")
                 return@runCatching
             }
@@ -70,12 +71,14 @@ internal class RemoteEntryPolicyFallback(
                 next[userId] = compile(settings.toModuleConfig())
             }
             values = next
-            RuntimeDiagnosticState.enabled = config.diagnostic || config.userSpaces.values.any { it.diagnostic }
+            if (!RuntimeComponentPolicy.snapshot().authoritative)
+                RuntimeDiagnosticState.enabled = config.diagnostic || config.userSpaces.values.any { it.diagnostic }
             record("POLICY_READ reason=$reason users=${next.keys} primaryRules=${next[0]?.rules?.size}")
         }.onFailure {
             // Fallback filtering is destructive. Invalid/missing policy must fail open instead of
             // retaining a stale snapshot after the manager has reset or replaced its config.
             values = mapOf(0 to Snapshot())
+            if (!RuntimeComponentPolicy.snapshot().authoritative) RuntimeDiagnosticState.enabled = false
             record("POLICY_READ_FAILED reason=$reason error=${it.javaClass.name} cleared=true")
         }
     }

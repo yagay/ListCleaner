@@ -82,14 +82,6 @@ class ListCleanerApp : Application(), XposedServiceHelper.OnServiceListener {
     private var corruptRecovery = false
     private var acknowledgedSessionGeneration = -1L
     private var acknowledgedRevision = -1L
-    private var observedRemotePreferences: SharedPreferences? = null
-    private val observedPreferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (!ObservedEntryCache.isRemoteKey(key)) return@OnSharedPreferenceChangeListener
-        applicationScope.launch {
-            synchronizeObservedEntries()
-            catalog.invalidate()
-        }
-    }
 
     /** A receiver/job cold start must not bootstrap UI catalogs or the LSPosed manager connection. */
     @Synchronized
@@ -136,14 +128,6 @@ class ListCleanerApp : Application(), XposedServiceHelper.OnServiceListener {
         val session = sessionRegistry.bind(service)
         acknowledgedSessionGeneration = -1L
         acknowledgedRevision = -1L
-        observedRemotePreferences?.unregisterOnSharedPreferenceChangeListener(observedPreferenceListener)
-        observedRemotePreferences = runCatching {
-            service.getRemotePreferences(RuleRepository.REMOTE_PREFS).also {
-                it.registerOnSharedPreferenceChangeListener(observedPreferenceListener)
-            }
-        }.onFailure {
-            Log.w(TAG, "Observed preference listener registration failed", it)
-        }.getOrNull()
         mutableService.value = service
         mutableServiceSession.value = session
         applicationScope.launch {
@@ -155,8 +139,6 @@ class ListCleanerApp : Application(), XposedServiceHelper.OnServiceListener {
     override fun onServiceDied(service: XposedService) {
         val cleared = sessionRegistry.clear(service) ?: return
         if (serviceSession.value?.generation == cleared.generation) {
-            observedRemotePreferences?.unregisterOnSharedPreferenceChangeListener(observedPreferenceListener)
-            observedRemotePreferences = null
             acknowledgedSessionGeneration = -1L
             acknowledgedRevision = -1L
             mutableServiceSession.value = null
@@ -241,7 +223,7 @@ class ListCleanerApp : Application(), XposedServiceHelper.OnServiceListener {
                         return@withContext false
                     }
                     if (!isCurrent(session) || rules.activeUser.value != userId) return@withContext false
-                    observedEntryCache.merge(verified)
+                    if (!observedEntryCache.mergeVerified(verified)) return@withContext false
                     catalog.invalidate()
                     Log.i(TAG, "DIRECT_SCAN_COMPLETED user=" + userId + " targets=" + verified.size)
                     return@withContext true
@@ -259,6 +241,7 @@ class ListCleanerApp : Application(), XposedServiceHelper.OnServiceListener {
     }
 
     suspend fun synchronizeObservedEntries(userId: Int = rules.activeUser.value): Int = withContext(Dispatchers.IO) {
+        if (!observedEntryCache.needsRemoteMigration(userId)) return@withContext observedEntryCache.snapshot().size
         val session = currentSession() ?: return@withContext observedEntryCache.snapshot().size
         runCatching {
             val prefs = session.service.getRemotePreferences(RuleRepository.REMOTE_PREFS)

@@ -260,11 +260,7 @@ class SettingsEntryAuthorityModule : XposedModule() {
 
         val policy = policyProvider.snapshot(userId)
         val selectedPackages = policy.selectedPackages(IntentKind.AUTOFILL)
-        if (RuntimeDiagnosticState.enabled) {
-            record(
-                "AUTOFILL_LEGACY_QUERY before=${values.size} selectedPackages=${selectedPackages.size} mode=${policy.modeFor(IntentKind.AUTOFILL)}"
-            )
-        }
+        diagnosticLogger.debug { "AUTOFILL_LEGACY_QUERY before=${values.size} selectedPackages=${selectedPackages.size} mode=${policy.modeFor(IntentKind.AUTOFILL)}" }
 
 
         val filtered = values.filter { value ->
@@ -300,12 +296,10 @@ class SettingsEntryAuthorityModule : XposedModule() {
     }
 
     private fun methods(clazz: Class<*>): Sequence<Method> =
-        ReflectionAccess.hierarchyMethods(clazz)
-            .filterNot { Modifier.isAbstract(it.modifiers) || it.declaringClass.isInterface }
-            .distinctBy(Method::toGenericString)
+        HookDiscoveryEngine.methods(clazz)
 
     private fun install(method: Method, id: String, hooker: XposedInterface.Hooker): Boolean {
-        if (Modifier.isAbstract(method.modifiers) || method.declaringClass.isInterface) return false
+        if (!HookDiscoveryEngine.hookable(method)) return false
         val key = "$id#${method.toGenericString()}"
         if (!installedMethods.add(key)) return false
         return runCatching {
@@ -318,6 +312,8 @@ class SettingsEntryAuthorityModule : XposedModule() {
             record("HOOK_FAILED id=$id method=${method.toGenericString()} error=${it.javaClass.name}")
         }.getOrDefault(false)
     }
+
+    private val diagnosticLogger = HookLogger(::record)
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"

@@ -7,7 +7,6 @@ import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshot
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshotCodec
-import java.util.concurrent.Executors
 
 /**
  * Captures only component and package identifiers. Never write Hook RemotePreferences:
@@ -17,11 +16,8 @@ import java.util.concurrent.Executors
 internal class RuntimeInterfaceCaptureWriter(
     private val record: (String) -> Unit,
 ) {
-    private val executor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "ListCleaner-InterfaceCapture").apply { isDaemon = true }
-    }
-    private val diagnosticLimiter = HookDiagnosticRateLimiter()
-    private val failureLimiter = HookDiagnosticRateLimiter(maxEventsPerWindow = 4, windowMillis = 60_000L, limitAll = true)
+
+    private val logger = HookLogger(record)
     private var lastKey = ""
     private var lastContent = ""
     private var lastMillis = 0L
@@ -61,12 +57,14 @@ internal class RuntimeInterfaceCaptureWriter(
                 uniqueComponents.size > RuntimeInterfaceSnapshotCodec.MAX_PACKAGES,
         )
         // Bind to immutable identifiers before enqueue: never retain a Resolver Activity in the mailbox.
-        executor.execute {
+        val safeContext = context?.applicationContext
+        val captureKey = "interface/$kind/$source/$userId/$callerUid/$requestAction/$requestMimeType/$requestHost/$requestToken"
+        val queued = HookTaskScheduler.captureLatest(captureKey) {
             runCatching {
                 val encoded = RuntimeInterfaceSnapshotCodec.encode(snapshot)
                 if (encoded.isBlank()) {
-                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=unencodable")
-                    return@execute
+                    logger.debug { "RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=unencodable" }
+                    return@captureLatest
                 }
                 val key = "$kind/$source/$userId/$callerUid/$requestAction/$requestMimeType/$requestHost/$requestToken"
                 // RoleController/ShortcutService return package-only lists.
@@ -87,12 +85,12 @@ internal class RuntimeInterfaceCaptureWriter(
                 }
                 val now = System.currentTimeMillis()
                 if (key == lastKey && digest == lastContent && now - lastMillis in 0L..1200L) {
-                    return@execute
+                    return@captureLatest
                 }
-                val ctx = context?.applicationContext ?: context ?: findFrameworkContext()
+                val ctx = safeContext ?: findFrameworkContext()
                 if (ctx == null) {
-                    recordFailure("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=no_framework_context")
-                    return@execute
+                    logger.failure { "RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=no_framework_context" }
+                    return@captureLatest
                 }
                 val extras = Bundle().apply {
                     putString("kind", kind.name)
@@ -101,25 +99,18 @@ internal class RuntimeInterfaceCaptureWriter(
                 }
                 if (!HookCaptureMailbox.store(ctx, key, RuntimeCaptureContract.METHOD_PUBLISH,
                         extras, encoded.length)) {
-                    recordFailure("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=mailbox_rejected")
-                    return@execute
+                    logger.failure { "RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=mailbox_rejected" }
+                    return@captureLatest
                 }
                 lastKey = key
                 lastContent = digest
                 lastMillis = now
-                recordDiagnostic("RUNTIME_RETURN_CAPTURE_CACHED kind=$kind source=$source count=${snapshot.totalComponents}")
+                logger.debug { "RUNTIME_RETURN_CAPTURE_CACHED kind=$kind source=$source count=${snapshot.totalComponents}" }
             }.onFailure {
-                recordFailure("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=${it.javaClass.name}")
+                logger.failure { "RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=${it.javaClass.name}" }
             }
         }
-    }
-
-    private fun recordDiagnostic(message: String) {
-        if (RuntimeDiagnosticState.enabled && diagnosticLimiter.allow(message)) record(message)
-    }
-
-    private fun recordFailure(message: String) {
-        if (failureLimiter.allow(message)) record(message)
+        if (!queued) logger.failure { "RUNTIME_RETURN_CAPTURE_QUEUE_FULL kind=$kind" }
     }
 
     /** Works in both the system_server hook and the standalone IntentResolver process. */

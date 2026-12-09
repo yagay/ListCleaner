@@ -114,23 +114,15 @@ class PackageScopedResolverFilterModule : XposedModule() {
         // Do not restore all hidden activities when an explicit filter yields
         // zero entries. The OS handles the empty-result presentation.
         if (filtered.size == result.values.size) {
-            recordDiagnostic("HIT kind=$kind count=${result.values.size} selectedPackages=${selected.size}")
+            diagnosticLogger.debug { "HIT kind=$kind count=${result.values.size} selectedPackages=${selected.size}" }
             return@Hooker original
         }
-        recordDiagnostic(
-            "FILTER kind=$kind before=${result.values.size} after=${filtered.size} " +
-                "selectedPackages=${selected.size} mode=${policy.modeFor(kind)}"
-        )
+        diagnosticLogger.debug { "FILTER kind=$kind before=${result.values.size} after=${filtered.size} " +
+                "selectedPackages=${selected.size} mode=${policy.modeFor(kind)}" }
         result.rebuild(filtered)
     }
 
-    private val diagnosticLimiter = HookDiagnosticRateLimiter()
-
-    private fun recordDiagnostic(message: String) {
-        if (!RuntimeDiagnosticState.enabled) return
-        if (!diagnosticLimiter.allow(message)) return
-        record(message)
-    }
+    private val diagnosticLogger = HookLogger(::record)
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"

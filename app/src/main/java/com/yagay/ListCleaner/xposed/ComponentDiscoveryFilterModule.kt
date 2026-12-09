@@ -99,43 +99,22 @@ class ComponentDiscoveryFilterModule : XposedModule() {
     }
 
     private fun installPackageManagerDiscoveryHooks(classLoader: ClassLoader) {
-        var installed = 0
-        var resolvedClasses = 0
-        val missingClasses = mutableListOf<Pair<String, String>>()
-        PMS_CLASSES.forEach { className ->
-            val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrElse {
-                missingClasses += className to it.javaClass.name
-                return@forEach
-            }
-            resolvedClasses++
-            generateSequence(clazz as Class<*>?) { it.superclass }
-                .flatMap { it.declaredMethods.asSequence() }
-                .filter { method ->
-                    !Modifier.isAbstract(method.modifiers) &&
-                        !method.declaringClass.isInterface &&
-                        isDiscoveryQueryMethod(method)
-                }
-                .distinctBy(Method::toGenericString)
-                .forEach { method ->
-                    val key = "PMS#${method.toGenericString()}"
-                    if (!installedMethods.add(key)) return@forEach
-                    runCatching {
-                        method.isAccessible = true
-                        hook(method).setId(PMS_HOOK_ID).intercept(discoveryQueryHooker(method))
-                        installed++
-                        record("PMS_HOOK_INSTALLED method=${method.toGenericString()}")
-                    }.onFailure {
-                        installedMethods.remove(key)
-                        record("PMS_HOOK_FAILED method=${method.toGenericString()} error=${it.javaClass.name}")
-                    }
-                }
-        }
-        if (resolvedClasses == 0) {
-            missingClasses.forEach { (className, errorName) ->
-                record("PMS_CLASS_UNAVAILABLE class=$className error=$errorName")
+        val result = HookDiscoveryEngine.install(classLoader, PMS_CLASSES.asIterable(), ::isDiscoveryQueryMethod) { method ->
+            val key = "PMS#${method.toGenericString()}"
+            if (!installedMethods.add(key)) false else runCatching {
+                method.isAccessible = true
+                hook(method).setId(PMS_HOOK_ID).intercept(discoveryQueryHooker(method))
+                record("PMS_HOOK_INSTALLED method=${method.toGenericString()}")
+                true
+            }.getOrElse {
+                installedMethods.remove(key)
+                record("PMS_HOOK_FAILED method=${method.toGenericString()} error=${it.javaClass.name}")
+                false
             }
         }
-        record("PMS_HOOKS_READY new=$installed total=${installedMethods.size}")
+        val active = installedMethods.count { it.startsWith("PMS#") }
+        if (active == 0) record("PMS_HOOKS_UNAVAILABLE resolved=${result.resolvedClasses} candidates=${result.candidates} missing=${result.missing} failures=${result.failed}")
+        record("PMS_HOOKS_READY new=${result.installed} total=${installedMethods.size}")
     }
 
     private fun isDiscoveryQueryMethod(method: Method): Boolean {
