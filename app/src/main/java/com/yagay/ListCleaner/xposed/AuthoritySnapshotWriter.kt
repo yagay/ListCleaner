@@ -41,7 +41,7 @@ internal class AuthoritySnapshotWriter(
             }
             .toList()
         val saved = persistence.replaceKind(kind, records, userId)
-        if (saved) record("AUTHORITY_SNAPSHOT kind=$kind count=${records.size}")
+        if (saved && RuntimeDiagnosticState.enabled) record("AUTHORITY_SNAPSHOT kind=$kind count=${records.size}")
         return saved
     }
 
@@ -71,7 +71,7 @@ internal class AuthoritySnapshotWriter(
             }
             .toList()
         val saved = persistence.replaceKind(kind, records, userId)
-        if (saved) record("AUTHORITY_SNAPSHOT kind=$kind count=${records.size}")
+        if (saved && RuntimeDiagnosticState.enabled) record("AUTHORITY_SNAPSHOT kind=$kind count=${records.size}")
         return saved
     }
 }

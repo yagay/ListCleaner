@@ -107,7 +107,7 @@ class ShortcutSurfaceModule : XposedModule() {
             return@Hooker original
         }
         if (call.queryFlags != null && call.queryFlags and SHORTCUT_MATCH_MASK == 0) {
-            record("SHORTCUT_QUERY_SKIP reason=flags caller=${call.callingPackage} flags=${call.queryFlags}")
+            recordDiagnostic("SHORTCUT_QUERY_SKIP reason=flags caller=${call.callingPackage} flags=${call.queryFlags}")
             return@Hooker original
         }
 
@@ -120,7 +120,7 @@ class ShortcutSurfaceModule : XposedModule() {
         val selected = policy.selected(IntentKind.SHORTCUT_ITEM)
         val priorities = policy.priorities(IntentKind.SHORTCUT_ITEM)
         if (selected.isEmpty() && priorities.isEmpty()) {
-            record("SHORTCUT_QUERY caller=${call.callingPackage} user=$userId candidates=${values.size} selected=0 mode=${policy.modeFor(IntentKind.SHORTCUT_ITEM)}")
+            recordDiagnostic("SHORTCUT_QUERY caller=${call.callingPackage} user=$userId candidates=${values.size} selected=0 mode=${policy.modeFor(IntentKind.SHORTCUT_ITEM)}")
             return@Hooker original
         }
 
@@ -134,14 +134,14 @@ class ShortcutSurfaceModule : XposedModule() {
             { (it as? ShortcutInfo)?.`package` ?: "" },
             { ReflectionAccess.userId((it as? ShortcutInfo)?.userHandle) ?: userId },
         )
-        record("SHORTCUT_POLICY caller=${call.callingPackage} user=$userId mode=${policy.modeFor(IntentKind.SHORTCUT_ITEM)} " +
+        recordDiagnostic("SHORTCUT_POLICY caller=${call.callingPackage} user=$userId mode=${policy.modeFor(IntentKind.SHORTCUT_ITEM)} " +
             "candidates=${values.size} parsed=${values.count { it is ShortcutInfo }} " +
             "selected=${selected.size} matched=${values.count { item -> (item as? ShortcutInfo)?.let { shortcutRule(it, it.activity)?.id in selected } == true }} " +
             "removed=${values.size - filtered.size} ordered=${ordered != values}")
         if (ordered == values) {
             original
         } else {
-            record(
+            recordDiagnostic(
                 "SHORTCUT_FILTER callerUid=${call.callerUid} callerPackage=${call.callingPackage} " +
                     "before=${values.size} after=${ordered.size} removed=${values.size - filtered.size} " +
                     "selected=${selected.size} priorities=${priorities.size} emptyAllowed=${ordered.isEmpty()}"
@@ -244,7 +244,7 @@ class ShortcutSurfaceModule : XposedModule() {
             original
         } else {
             val replacement = indices.map { values[it] }
-            record(
+            recordDiagnostic(
                 "DIRECT_FILTER callerUid=$callerUid callerPackage=$callingPackage before=${values.size} " +
                     "after=${replacement.size} parsed=${ruleIds.count { it != null }} " +
                     "selected=${selected.size} priorities=${priorities.size}"
@@ -330,7 +330,7 @@ class ShortcutSurfaceModule : XposedModule() {
                 }
             }
         }
-        record("DISCOVERY_RESULT count=${synthetic.size}")
+        recordDiagnostic("DISCOVERY_RESULT count=${synthetic.size}")
         result.rebuild(synthetic)
     }
 
@@ -352,6 +352,14 @@ class ShortcutSurfaceModule : XposedModule() {
                     "message=${it.message?.take(160) ?: "none"}"
             )
         }
+    }
+
+    private val diagnosticLimiter = HookDiagnosticRateLimiter()
+
+    private fun recordDiagnostic(message: String) {
+        if (!RuntimeDiagnosticState.enabled) return
+        if (!diagnosticLimiter.allow(message)) return
+        record(message)
     }
 
     private fun record(message: String) {

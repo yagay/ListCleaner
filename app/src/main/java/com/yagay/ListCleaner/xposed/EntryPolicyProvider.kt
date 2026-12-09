@@ -61,6 +61,7 @@ internal class EntryPolicyProvider(
             modeOverrides = local.modeOverrides,
             entryRules = local.rules,
             entryPriorities = local.priorities,
+            diagnostic = local.diagnostic,
         )
     }
 }

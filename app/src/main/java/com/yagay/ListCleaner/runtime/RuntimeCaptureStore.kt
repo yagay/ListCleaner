@@ -9,6 +9,7 @@ import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshot
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshotCodec
 import com.yagay.ListCleaner.domain.ObservedEntrySnapshot
+import com.yagay.ListCleaner.domain.OBSERVABLE_ENTRY_KINDS
 import com.yagay.ListCleaner.domain.ObservedEntryCacheCodec
 import com.yagay.ListCleaner.data.ObservedEntryCache
 import com.yagay.ListCleaner.ListCleanerApp
@@ -27,6 +28,8 @@ internal class RuntimeCaptureStore {
 
     @Synchronized
     internal fun accept(ctx: android.content.Context, callingUid: Int, method: String, extras: Bundle?): Bundle? {
+        if (method == RuntimeCaptureContract.METHOD_PUBLISH_OBSERVED)
+            return acceptObserved(ctx, callingUid, extras)
         if (method == RuntimeCaptureContract.METHOD_PUBLISH_SHORTCUTS)
             return acceptShortcutSnapshot(ctx, callingUid, extras)
         if (method == RuntimeCaptureContract.METHOD_PUBLISH_NOTIFICATION_HISTORY) {
@@ -82,6 +85,33 @@ internal class RuntimeCaptureStore {
             }.apply()
         PreviewCaptureSessionStore.recordIfMatching(ctx, snapshot, encoded)
         return Bundle().apply { putBoolean("accepted", true) }
+    }
+
+    private fun acceptObserved(ctx: android.content.Context, uid: Int, extras: Bundle?): Bundle? {
+        if (!trustedFrameworkUid(ctx, uid)) return null
+        val op = extras?.getString(RuntimeCaptureContract.KEY_OBSERVED_OP) ?: return null
+        val kind = extras.getString(RuntimeCaptureContract.KEY_OBSERVED_KIND)?.let { name ->
+            OBSERVABLE_ENTRY_KINDS.firstOrNull { it.name == name }
+        } ?: return null
+        val user = extras.getInt(RuntimeCaptureContract.KEY_OBSERVED_USER, -1)
+        if (user !in 0..21474 || (uid != Process.SYSTEM_UID && user != AndroidUid.userId(uid))) return null
+        val encoded = extras.getString(RuntimeCaptureContract.KEY_OBSERVED_ENTRIES)
+            ?.takeIf { it.isNotBlank() && it.length <= RuntimeCaptureContract.MAX_IPC_CHARS } ?: return null
+        val payload = runCatching { Json.decodeFromString(ObservedEntrySnapshot.serializer(), encoded) }.getOrNull()
+            ?: return null
+        if (payload.version != 1 || payload.entries.size > ObservedEntryCacheCodec.MAX_ENTRIES ||
+            payload.entries.any { it.kind != kind.name || it.userId != user || it.validatedOrNull() == null }) return null
+        val cache = ObservedEntryCache(ctx)
+        val saved = when (op) {
+            RuntimeCaptureContract.OP_REPLACE_KIND -> {
+                if (kind == IntentKind.SHORTCUT_ITEM) return null
+                cache.reconcileKind(kind, payload.entries, user)
+            }
+            RuntimeCaptureContract.OP_MERGE -> { cache.merge(payload.entries); true }
+            else -> return null
+        }
+        if (saved) (ctx.applicationContext as? ListCleanerApp)?.invalidateCatalogIfInitialized()
+        return Bundle().apply { putBoolean("accepted", saved) }
     }
 
     /**

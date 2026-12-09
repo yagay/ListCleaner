@@ -29,6 +29,19 @@ internal class ObservedEntryCache(context: Context) {
         return merged
     }
 
+    /** Manager-owned authoritative inventory for one kind and user. */
+    @Synchronized
+    fun reconcileKind(kind: IntentKind, entries: List<ObservedEntryRecord>, userId: Int): Boolean {
+        if (userId !in 0..21474 || entries.size > ObservedEntryCacheCodec.MAX_ENTRIES) return false
+        if (entries.any { it.kind != kind.name || it.userId != userId || it.validatedOrNull() == null }) return false
+        if (kind == IntentKind.SHORTCUT_ITEM) return replaceLauncherSnapshot(userId, entries)
+        val updated = ObservedEntryCacheCodec.reconcileRemote(snapshot(), entries, setOf(kind), userId)
+        val encoded = ObservedEntryCacheCodec.encode(updated)
+        if (encoded.length > ObservedEntryCacheCodec.MAX_ENCODED_CHARS) return false
+        return prefs.edit().putString(KEY_ENTRIES, encoded)
+            .putBoolean("observed_authority_${kind.name}_$userId", true).commit()
+    }
+
     /**
      * Read the legacy aggregate snapshot plus independently persisted per-kind snapshots.
      * Per-kind keys replace only their own authority surface, preventing one Xposed process from
@@ -52,6 +65,8 @@ internal class ObservedEntryCache(context: Context) {
             // LSPosed preference values must never erase the new provider-owned inventory.
             if (kind == IntentKind.SHORTCUT_ITEM &&
                 prefs.getBoolean(LAUNCHER_AUTHORITY_PREFIX + userId, false)) return@forEach
+            if (prefs.getBoolean("observed_authority_${kind.name}_$userId", false)) return@forEach
+            if (encoded == null) return@forEach
             val remote = ObservedEntryCacheCodec.decode(encoded)
                 .filter { it.kind == kind.name && it.userId == userId }
             // Launcher process owns a complete Shortcut Host inventory, while

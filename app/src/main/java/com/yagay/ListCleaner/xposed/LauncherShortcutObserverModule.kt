@@ -72,7 +72,7 @@ class LauncherShortcutObserverModule : XposedModule() {
             // selection. Start the observer now, but the scan itself will not
             // query without host permission. Periodic retries handle that case.
             val host = runCatching { launcher.hasShortcutHostPermission() }.getOrDefault(false)
-            if (!host) record("OBSERVER_DEFERRED reason=shortcut_host_permission_missing")
+            if (!host) recordDiagnostic("OBSERVER_DEFERRED reason=shortcut_host_permission_missing")
             started = true
             start(context.applicationContext, launcher)
         }
@@ -127,7 +127,7 @@ class LauncherShortcutObserverModule : XposedModule() {
 
     private fun scan(context: Context, launcher: LauncherApps) {
         if (!runCatching { launcher.hasShortcutHostPermission() }.getOrDefault(false)) {
-            record("SCAN_SKIPPED reason=host_permission_missing")
+            recordDiagnostic("SCAN_SKIPPED reason=host_permission_missing")
             return
         }
         val profiles = runCatching { launcher.profiles }.getOrElse {
@@ -156,7 +156,7 @@ class LauncherShortcutObserverModule : XposedModule() {
             if (unlocked == false || now < (deferredUntil[userId] ?: 0L)) {
                 if (unlocked == false) deferredUntil[userId] = now + LOCKED_RETRY_MS
                 deferred++
-                record("SCAN_DEFERRED user=$userId reason=locked_or_backoff snapshot=retained")
+                recordDiagnostic("SCAN_DEFERRED user=$userId reason=locked_or_backoff snapshot=retained")
                 return@forEach
             }
             val shortcuts = try {
@@ -167,7 +167,7 @@ class LauncherShortcutObserverModule : XposedModule() {
                 if (locked) {
                     deferredUntil[userId] = now + LOCKED_RETRY_MS
                     deferred++
-                    record("SCAN_DEFERRED user=$userId reason=profile_locked snapshot=retained")
+                    recordDiagnostic("SCAN_DEFERRED user=$userId reason=profile_locked snapshot=retained")
                 } else {
                     failed++
                     record("SCAN_FAILED user=$userId error=${error.javaClass.simpleName} detail=${error.message?.take(160)} snapshot=retained")
@@ -180,7 +180,7 @@ class LauncherShortcutObserverModule : XposedModule() {
             }
             if (shortcuts.size > MAX_SHORTCUTS) {
                 failed++
-                record("SCAN_SKIPPED user=$userId reason=oversized count=${shortcuts.size} snapshot=retained")
+                recordDiagnostic("SCAN_SKIPPED user=$userId reason=oversized count=${shortcuts.size} snapshot=retained")
                 return@forEach
             }
             val records = shortcuts.asSequence()
@@ -206,14 +206,14 @@ class LauncherShortcutObserverModule : XposedModule() {
             if (publishShortcuts(context, userId, records)) {
                 completed++
                 persisted += records.size
-                record("SCAN_OK user=$userId observed=${records.size} persisted=${records.size}")
+                recordDiagnostic("SCAN_OK user=$userId observed=${records.size} persisted=${records.size}")
             } else {
                 failed++
                 record("SCAN_FAILED user=$userId reason=mailbox_cache_failed observed=${records.size} snapshot=retained")
             }
         }
         lastScan = System.currentTimeMillis()
-        record("SCAN_FINISHED profiles=${profiles.size} complete=$completed observed=$observed persisted=$persisted deferred=$deferred failed=$failed")
+        recordDiagnostic("SCAN_FINISHED profiles=${profiles.size} complete=$completed observed=$observed persisted=$persisted deferred=$deferred failed=$failed")
     }
 
     /** Null means the vendor does not expose the cross-user unlock API to HOME. */
@@ -250,6 +250,12 @@ class LauncherShortcutObserverModule : XposedModule() {
             .getDeclaredMethod("currentApplication")
             .invoke(null) as? Context
     }.getOrNull()
+
+    private val diagnosticLimiter = HookDiagnosticRateLimiter()
+
+    private fun recordDiagnostic(message: String) {
+        if (RuntimeDiagnosticState.enabled && diagnosticLimiter.allow(message)) record(message)
+    }
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"

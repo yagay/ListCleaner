@@ -260,9 +260,11 @@ class SettingsEntryAuthorityModule : XposedModule() {
 
         val policy = policyProvider.snapshot(userId)
         val selectedPackages = policy.selectedPackages(IntentKind.AUTOFILL)
-        record(
-            "AUTOFILL_LEGACY_QUERY before=${values.size} selectedPackages=${selectedPackages.size} mode=${policy.modeFor(IntentKind.AUTOFILL)}"
-        )
+        if (RuntimeDiagnosticState.enabled) {
+            record(
+                "AUTOFILL_LEGACY_QUERY before=${values.size} selectedPackages=${selectedPackages.size} mode=${policy.modeFor(IntentKind.AUTOFILL)}"
+            )
+        }
 
 
         val filtered = values.filter { value ->
@@ -298,9 +300,12 @@ class SettingsEntryAuthorityModule : XposedModule() {
     }
 
     private fun methods(clazz: Class<*>): Sequence<Method> =
-        ReflectionAccess.hierarchyMethods(clazz).distinctBy(Method::toGenericString)
+        ReflectionAccess.hierarchyMethods(clazz)
+            .filterNot { Modifier.isAbstract(it.modifiers) || it.declaringClass.isInterface }
+            .distinctBy(Method::toGenericString)
 
     private fun install(method: Method, id: String, hooker: XposedInterface.Hooker): Boolean {
+        if (Modifier.isAbstract(method.modifiers) || method.declaringClass.isInterface) return false
         val key = "$id#${method.toGenericString()}"
         if (!installedMethods.add(key)) return false
         return runCatching {

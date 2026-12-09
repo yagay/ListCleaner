@@ -21,6 +21,7 @@ internal class RemoteEntryPolicyFallback(
         val modeOverrides: Map<IntentKind, DisplayMode> = emptyMap(),
         val rules: Set<String> = emptySet(),
         val priorities: Map<IntentKind, List<String>> = emptyMap(),
+        val diagnostic: Boolean = false,
     )
 
     // One immutable generation prevents adapters from reading one user's rules from a
@@ -62,12 +63,14 @@ internal class RemoteEntryPolicyFallback(
                 modeOverrides = single.modeOverrides + IntentKind.entries.filter { (it.entryGroup() in single.disabledEntryGroups || it in single.disabledEntryKinds) }.associateWith { DisplayMode.SHOW_ALL },
                 rules = selectRules(single).toSet(),
                 priorities = selectPriorities(single).mapValues { (_, packages) -> packages.toList() },
+                diagnostic = single.diagnostic,
             )
             val next = linkedMapOf(0 to compile(config))
             config.userSpaces.forEach { (userId, settings) ->
                 next[userId] = compile(settings.toModuleConfig())
             }
             values = next
+            RuntimeDiagnosticState.enabled = config.diagnostic || config.userSpaces.values.any { it.diagnostic }
             record("POLICY_READ reason=$reason users=${next.keys} primaryRules=${next[0]?.rules?.size}")
         }.onFailure {
             // Fallback filtering is destructive. Invalid/missing policy must fail open instead of

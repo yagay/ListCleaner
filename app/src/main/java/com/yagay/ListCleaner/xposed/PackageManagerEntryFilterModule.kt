@@ -179,7 +179,7 @@ class PackageManagerEntryFilterModule : XposedModule() {
             method.name, method.parameterTypes.map { parameter -> parameter.name }, chain.args,
         ) ?: run {
             // Do not apply user 0 filters to a cross-profile query with unknown user.
-            record("QUERY_SKIP kind=${spec.kind} reason=unknown_target_user callerUid=$callerUid")
+            recordDiagnostic("QUERY_SKIP kind=${spec.kind} reason=unknown_target_user callerUid=$callerUid")
             return@Hooker chain.proceed()
         }
         val policy = policyProvider.snapshot(targetUserId)
@@ -201,7 +201,7 @@ class PackageManagerEntryFilterModule : XposedModule() {
         val packageManagerIsAuthority = spec.kind.entryAuthority() == EntryAuthority.PACKAGE_MANAGER
         val mayFilterPrivilegedUi = privilegedConfigurationUi && packageManagerIsAuthority
         if (!ordinaryCaller && !mayFilterPrivilegedUi) {
-            record(
+            recordDiagnostic(
                 "SYSTEM_CALLER_BYPASS kind=${spec.kind} authority=${spec.kind.entryAuthority()} " +
                     "action=${(intent.selector ?: intent).action} callerUid=$callerUid binderUid=$binderUid " +
                     "callerPid=$binderPid callerProcess=${callerProcess ?: "unknown"}"
@@ -210,7 +210,7 @@ class PackageManagerEntryFilterModule : XposedModule() {
         }
 
         val selectedPackages = if (spec.matchByPackage) policy.selectedPackages(spec.kind) else emptySet()
-        record(
+        recordDiagnostic(
             "QUERY kind=${spec.kind} action=${(intent.selector ?: intent).action} callerUid=$callerUid " +
                 "callerPid=$binderPid callerProcess=${callerProcess ?: "unknown"} " +
                 "match=${if (spec.matchByPackage) "package" else "component"} selected=${selected.size}"
@@ -267,7 +267,7 @@ class PackageManagerEntryFilterModule : XposedModule() {
             ).orEmpty(),
         )
         if (removed == 0 && ordered == result.values) return@Hooker original
-        record(
+        recordDiagnostic(
             "RESULT kind=${spec.kind} callerUid=$callerUid before=${result.values.size} " +
                 "after=${ordered.size} removed=$removed priorities=${priorities.size} " +
                 "emptyAllowed=${ordered.isEmpty()}"
@@ -295,8 +295,13 @@ class PackageManagerEntryFilterModule : XposedModule() {
 
     private val diagnosticLimiter = HookDiagnosticRateLimiter()
 
-    private fun record(message: String) {
+    private fun recordDiagnostic(message: String) {
+        if (!RuntimeDiagnosticState.enabled) return
         if (!diagnosticLimiter.allow(message)) return
+        record(message)
+    }
+
+    private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"
         runCatching { Log.i(TAG, line) }
         runCatching { log(Log.INFO, TAG, line) }

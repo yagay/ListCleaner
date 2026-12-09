@@ -1,16 +1,34 @@
 package com.yagay.ListCleaner.xposed
 
+import android.content.Context
 import android.content.SharedPreferences
+import android.os.Bundle
+import com.yagay.ListCleaner.runtime.HookCaptureMailbox
 import com.yagay.ListCleaner.data.ObservedEntryCache
 import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.ObservedEntryCacheCodec
 import com.yagay.ListCleaner.domain.ObservedEntryRecord
+import com.yagay.ListCleaner.domain.RuntimeCaptureContract
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
-/** Persists runtime-observed entries through libxposed RemotePreferences. */
+/**
+ * Persists runtime-observed entries via RemotePreferences when writable, or falls back to
+ * the existing authenticated pull-only mailbox when RemotePreferences is read-only.
+ */
 internal class RemoteObservedEntryPersistence(
     private val preferences: SharedPreferences,
     private val record: (String) -> Unit,
+    private val contextProvider: () -> Context? = ::defaultAppContext,
 ) {
+    @Volatile
+    private var remotePrefsReadOnly = false
+    private val lastPublishedByScope = ConcurrentHashMap<String, String>()
+    private val failureLimiter = HookDiagnosticRateLimiter(maxEventsPerWindow = 4, windowMillis = 60_000L, limitAll = true)
+    private val executor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "ListCleaner-ObservedCache").apply { isDaemon = true }
+    }
+
     /**
      * Delta-style observations are isolated by kind so independent Xposed processes never race on
      * one aggregate JSON value. The read/merge/write cycle is now scoped to one logical surface.
@@ -25,8 +43,14 @@ internal class RemoteObservedEntryPersistence(
         }.groupBy({ it.first }, { it.second })
         return grouped.all { (scope, values) ->
             val (kind, userId) = scope
-            update(ObservedEntryCache.remoteKey(kind, userId)) { previous ->
-                ObservedEntryCacheCodec.merge(previous, values)
+            val key = ObservedEntryCache.remoteKey(kind, userId)
+            if (remotePrefsReadOnly) {
+                publishMergeViaProvider(kind, userId, values)
+                true
+            } else {
+                update(key, kind, userId, values) { previous ->
+                    ObservedEntryCacheCodec.merge(previous, values)
+                }
             }
         }
     }
@@ -35,32 +59,132 @@ internal class RemoteObservedEntryPersistence(
      * Replace one authority surface without reading or rewriting other kinds. Empty snapshots are
      * meaningful and therefore still write an encoded empty list for this kind.
      */
-    fun replaceKind(kind: IntentKind, entries: Collection<ObservedEntryRecord>, userId: Int = 0): Boolean = runCatching {
-        val encoded = ObservedEntryCacheCodec.encode(
-            entries.mapNotNull(ObservedEntryRecord::validatedOrNull)
-                .filter { it.kind == kind.name && it.userId == userId }
-        )
-        check(encoded.length <= ObservedEntryCacheCodec.MAX_ENCODED_CHARS)
-        preferences.edit()
-            .putString(ObservedEntryCache.remoteKey(kind, userId), encoded)
-            .commit()
-    }.onFailure {
-        record("OBSERVED_CACHE_WRITE_FAILED kind=${kind.name} error=${it.javaClass.name}")
-    }.getOrDefault(false)
+    fun replaceKind(kind: IntentKind, entries: Collection<ObservedEntryRecord>, userId: Int = 0): Boolean {
+        val scoped = entries.mapNotNull(ObservedEntryRecord::validatedOrNull)
+            .filter { it.kind == kind.name && it.userId == userId }
+        val encoded = ObservedEntryCacheCodec.encode(scoped)
+        if (encoded.length > ObservedEntryCacheCodec.MAX_ENCODED_CHARS) return false
+        val scopeKey = "${kind.name}:$userId"
+        if (!remotePrefsReadOnly && lastPublishedByScope[scopeKey] == encoded) return true
+
+        if (!remotePrefsReadOnly) {
+            val writeResult = runCatching {
+                preferences.edit()
+                    .putString(ObservedEntryCache.remoteKey(kind, userId), encoded)
+                    .commit()
+            }
+            if (writeResult.isSuccess) {
+                if (writeResult.getOrDefault(false)) {
+                    lastPublishedByScope[scopeKey] = encoded
+                    return true
+                }
+            } else {
+                val error = writeResult.exceptionOrNull()
+                if (error is UnsupportedOperationException) {
+                    remotePrefsReadOnly = true
+                } else if (error != null) {
+                    recordFailure("OBSERVED_CACHE_WRITE_FAILED kind=${kind.name} error=${error.javaClass.name}")
+                    return false
+                }
+            }
+        }
+        publishReplaceViaProvider(kind, userId, encoded, scopeKey)
+        return true
+    }
 
     @Synchronized
     private fun update(
         key: String,
+        kind: IntentKind,
+        userId: Int,
+        delta: List<ObservedEntryRecord>,
         transform: (List<ObservedEntryRecord>) -> List<ObservedEntryRecord>,
-    ): Boolean = runCatching {
-        val previousEncoded = preferences.getString(key, null)
-        val previous = ObservedEntryCacheCodec.decode(previousEncoded)
-        val encoded = ObservedEntryCacheCodec.encode(transform(previous))
-        if (encoded == previousEncoded) return@runCatching true
-        check(encoded.length <= ObservedEntryCacheCodec.MAX_ENCODED_CHARS)
-        preferences.edit().putString(key, encoded).commit()
-    }.onFailure {
-        record("OBSERVED_CACHE_WRITE_FAILED key=$key error=${it.javaClass.name}")
-    }.getOrDefault(false)
+    ): Boolean {
+        val writeResult = runCatching {
+            val previousEncoded = preferences.getString(key, null)
+            val previous = ObservedEntryCacheCodec.decode(previousEncoded)
+            val encoded = ObservedEntryCacheCodec.encode(transform(previous))
+            if (encoded == previousEncoded) return@runCatching true
+            check(encoded.length <= ObservedEntryCacheCodec.MAX_ENCODED_CHARS)
+            preferences.edit().putString(key, encoded).commit()
+        }
+        if (writeResult.isSuccess) return writeResult.getOrDefault(false)
+        val error = writeResult.exceptionOrNull()
+        if (error is UnsupportedOperationException) {
+            remotePrefsReadOnly = true
+            publishMergeViaProvider(kind, userId, delta)
+            return true
+        }
+        if (error != null) {
+            recordFailure("OBSERVED_CACHE_WRITE_FAILED key=$key error=${error.javaClass.name}")
+        }
+        return false
+    }
+
+    private fun publishReplaceViaProvider(
+        kind: IntentKind,
+        userId: Int,
+        encoded: String,
+        scopeKey: String,
+    ) {
+        if (encoded.length > RuntimeCaptureContract.MAX_IPC_CHARS) return
+        executor.execute {
+            if (sendToProvider(RuntimeCaptureContract.OP_REPLACE_KIND, kind, userId, encoded)) {
+                lastPublishedByScope[scopeKey] = encoded
+            }
+        }
+    }
+
+    private fun publishMergeViaProvider(
+        kind: IntentKind,
+        userId: Int,
+        entries: List<ObservedEntryRecord>,
+    ) {
+        val encoded = ObservedEntryCacheCodec.encode(entries)
+        if (encoded.isBlank() || encoded.length > RuntimeCaptureContract.MAX_IPC_CHARS) return
+        val digestKey = "merge:${kind.name}:$userId"
+        val signature = entries.joinToString("|") { it.key }
+        if (!remotePrefsReadOnly && lastPublishedByScope[digestKey] == signature) return
+        executor.execute {
+            if (sendToProvider(RuntimeCaptureContract.OP_MERGE, kind, userId, encoded)) {
+                lastPublishedByScope[digestKey] = signature
+            }
+        }
+    }
+
+    // Queue in the existing bounded, pull-only mailbox; never acquire a provider or wake the manager.
+    private fun sendToProvider(op: String, kind: IntentKind, userId: Int, encoded: String): Boolean {
+        val ctx = contextProvider()?.let { it.applicationContext ?: it } ?: return false
+        return runCatching {
+            val extras = Bundle().apply {
+                putString(RuntimeCaptureContract.KEY_OBSERVED_OP, op)
+                putString(RuntimeCaptureContract.KEY_OBSERVED_KIND, kind.name)
+                putInt(RuntimeCaptureContract.KEY_OBSERVED_USER, userId)
+                putString(RuntimeCaptureContract.KEY_OBSERVED_ENTRIES, encoded)
+            }
+            val key = if (op == RuntimeCaptureContract.OP_REPLACE_KIND) "observed/$op/$kind/$userId"
+                else "observed/$op/$kind/$userId/${encoded.hashCode()}"
+            HookCaptureMailbox.store(ctx, key, RuntimeCaptureContract.METHOD_PUBLISH_OBSERVED, extras, encoded.length)
+        }.onFailure { recordFailure("OBSERVED_CACHE_WRITE_FAILED kind=${kind.name} error=${it.javaClass.name}") }
+            .getOrDefault(false)
+    }
+
+    private fun recordFailure(message: String) {
+        if (failureLimiter.allow(message)) record(message)
+    }
+
+    private companion object {
+        fun defaultAppContext(): Context? = runCatching {
+            val threadClass = Class.forName("android.app.ActivityThread")
+            val thread = threadClass.getDeclaredMethod("currentActivityThread")
+                .apply { isAccessible = true }.invoke(null)
+            val app = threadClass.getDeclaredMethod("currentApplication")
+                .apply { isAccessible = true }.invoke(null) as? Context
+            app ?: thread?.let {
+                threadClass.getDeclaredMethod("getSystemContext")
+                    .apply { isAccessible = true }.invoke(it) as? Context
+            }
+        }.getOrNull()
+    }
 }
 
