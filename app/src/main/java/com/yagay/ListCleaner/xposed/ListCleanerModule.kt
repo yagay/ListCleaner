@@ -277,6 +277,7 @@ class ListCleanerModule : XposedModule() {
                 ensurePreferenceListener()
             }
 
+            var handlerHooks = 0
             param.oldHookHandles.forEach { handle ->
                 val method = handle.executable as? Method
                 method?.declaringClass?.classLoader?.let(loaders::add)
@@ -308,7 +309,7 @@ class ListCleanerModule : XposedModule() {
                         handle.replaceHook(alphabeticalOrderHooker())
                         installedMethods.add("ALPHA#${method.toGenericString()}")
                     }
-                    handlers.any { it.replaceHookHandle(handle) } -> Unit
+                    handlers.any { it.replaceHookHandle(handle) } -> handlerHooks++
                     else -> handle.unhook()
                 }
             }
@@ -321,19 +322,24 @@ class ListCleanerModule : XposedModule() {
 
             if (coreEnabled) {
                 val baseProcess = processName.substringBefore(':')
+                val isLazyResolverHost = processName == "system:ui" || processName == SYSTEM_UI_PACKAGE
+                val hasResolverHooks = installedMethods.any { it.endsWith("@${Layer.RESOLVER}") }
                 val expectedLayer = when {
                     systemServer -> Layer.SYSTEM
                     baseProcess == FRAMEWORK_PACKAGE || baseProcess == INTENT_RESOLVER_PACKAGE -> Layer.RESOLVER
+                    isLazyResolverHost && hasResolverHooks -> Layer.RESOLVER
                     else -> null
                 }
-                loaders.forEach { loader ->
-                    when (expectedLayer) {
-                        Layer.SYSTEM -> {
-                            DirectShareActiveScanBridge.initialize(loader, ::record)
-                            installSystemServerQueryHooks(loader)
-                        }
-                        Layer.RESOLVER -> installResolverClientHooks(loader)
-                        null -> record("HOT_RELOAD_SKIP package=$baseProcess reason=system_scope_pseudo_process")
+                when (expectedLayer) {
+                    Layer.SYSTEM -> loaders.forEach { loader ->
+                        DirectShareActiveScanBridge.initialize(loader, ::record)
+                        installSystemServerQueryHooks(loader)
+                    }
+                    Layer.RESOLVER -> loaders.forEach { loader ->
+                        installResolverClientHooks(loader)
+                    }
+                    null -> if (!isLazyResolverHost) {
+                        record("HOT_RELOAD_SKIP package=$baseProcess reason=system_scope_pseudo_process")
                     }
                 }
                 if (expectedLayer != null) {
@@ -343,9 +349,10 @@ class ListCleanerModule : XposedModule() {
                 }
             }
             handlers.forEach { it.onHotReloaded(loaders) }
+            val coreHooks = installedMethods.size
             record(
-                "HOT_RELOAD_READY version=${BuildConfig.VERSION_CODE} hooks=${installedMethods.size} " +
-                    "handlers=${handlers.size}"
+                "HOT_RELOAD_READY version=${BuildConfig.VERSION_CODE} hooks=${coreHooks + handlerHooks} " +
+                    "coreHooks=$coreHooks handlerHooks=$handlerHooks handlers=${handlers.size}"
             )
             if (coreEnabled && !systemServer && !processName.startsWith(SYSTEM_UI_PACKAGE)) recordOrderingCapability()
         } catch (failure: Throwable) {
