@@ -344,11 +344,14 @@ internal class SystemManagerEntryFilterModule(host: XposedHandlerHost) : XposedH
     private fun reflectedResolveInfo(value: Any?): android.content.pm.ResolveInfo? =
         ReflectionAccess.invokeNoArg(value, "getResolveInfo") as? android.content.pm.ResolveInfo
 
+    private data class CachedProcessName(val uid: Int, val name: String?, val timestampMs: Long)
+    private val processNameCache = ConcurrentHashMap<Int, CachedProcessName>()
+
     private fun shouldFilter(caller: CallerContext, policy: RuntimeComponentPolicySnapshot): Boolean {
         if (ManagerIdentity.matches(caller.uid, policy.managerAppId)) return false
         if (FilterPolicy.ordinaryAppCaller(caller.uid)) return true
         if (caller.pid <= 0 || caller.pid == Process.myPid()) return false
-        val value = caller.process?.lowercase() ?: return false
+        val value = (caller.process ?: callerProcessName(caller.pid, caller.uid))?.lowercase() ?: return false
         return "settings" in value || "permissioncontroller" in value ||
             "rolecontroller" in value || "role.controller" in value
     }
@@ -356,12 +359,18 @@ internal class SystemManagerEntryFilterModule(host: XposedHandlerHost) : XposedH
     private fun currentCaller(): CallerContext {
         val uid = Binder.getCallingUid()
         val pid = Binder.getCallingPid()
-        return CallerContext(uid, pid, callerProcessName(pid))
+        return CallerContext(uid, pid, null)
     }
 
-    private fun callerProcessName(pid: Int): String? {
+    private fun callerProcessName(pid: Int, uid: Int): String? {
         if (pid <= 0) return null
-        return runCatching {
+        val now = android.os.SystemClock.elapsedRealtime()
+        processNameCache[pid]?.let { cached ->
+            if (cached.uid == uid && now - cached.timestampMs in 0L..60_000L) {
+                return cached.name
+            }
+        }
+        val name = runCatching {
             File("/proc/$pid/cmdline").inputStream().use { input ->
                 val buffer = ByteArray(256)
                 val count = input.read(buffer)
@@ -369,6 +378,9 @@ internal class SystemManagerEntryFilterModule(host: XposedHandlerHost) : XposedH
                     .substringBefore('\u0000').trim().ifBlank { null }
             }
         }.getOrNull()
+        if (processNameCache.size >= 64) processNameCache.clear()
+        processNameCache[pid] = CachedProcessName(uid, name, now)
+        return name
     }
 
     private fun methods(clazz: Class<*>): Sequence<Method> =

@@ -9,7 +9,6 @@ import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshot
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshotCodec
-import java.util.concurrent.Executors
 
 /**
  * Captures only component and package identifiers. Never write Hook RemotePreferences:
@@ -19,9 +18,6 @@ import java.util.concurrent.Executors
 internal class RuntimeInterfaceCaptureWriter(
     private val record: (String) -> Unit,
 ) {
-    private val executor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "ListCleaner-InterfaceCapture").apply { isDaemon = true }
-    }
     private val diagnosticLimiter = HookDiagnosticRateLimiter()
     private val failureLimiter = HookDiagnosticRateLimiter(maxEventsPerWindow = 4, windowMillis = 60_000L)
     private var lastKey = ""
@@ -63,7 +59,7 @@ internal class RuntimeInterfaceCaptureWriter(
                 uniqueComponents.size > RuntimeInterfaceSnapshotCodec.MAX_PACKAGES,
         )
         // Bind to immutable identifiers before enqueue: never retain a Resolver Activity.
-        executor.execute {
+        SharedBackgroundExecutor.execute {
             runCatching {
                 val encoded = RuntimeInterfaceSnapshotCodec.encode(snapshot)
                 if (encoded.isBlank()) {
@@ -167,7 +163,7 @@ internal class RuntimeInterfaceCaptureWriter(
     }
 
     fun shutdown() {
-        executor.shutdownNow()
+        // SharedBackgroundExecutor is shut down once by ListCleanerModule.onHotReloading().
     }
 
     /** Works in both the system_server hook and the standalone IntentResolver process. */

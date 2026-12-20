@@ -128,8 +128,11 @@ internal class LauncherShortcutObserverModule(host: XposedHandlerHost) : XposedH
         // Query once on startup, then refresh on broadcasts and periodically in
         // case a ShortcutService event was missed while the launcher was idle.
         refreshSoon()
-        worker.scheduleWithFixedDelay({ scan(context, launcher) },
-            REFRESH_MINUTES, REFRESH_MINUTES, TimeUnit.MINUTES)
+        worker.scheduleWithFixedDelay({
+            val power = runCatching { context.getSystemService(android.os.PowerManager::class.java) }.getOrNull()
+            if (power != null && !power.isInteractive) return@scheduleWithFixedDelay
+            scan(context, launcher)
+        }, REFRESH_MINUTES, REFRESH_MINUTES, TimeUnit.MINUTES)
         record("OBSERVER_READY launcher=${context.packageName}")
     }
 
@@ -245,7 +248,7 @@ internal class LauncherShortcutObserverModule(host: XposedHandlerHost) : XposedH
 
     private companion object {
         const val TAG = "ListCleaner.LauncherObserver"
-        const val REFRESH_MINUTES = 60L
+        const val REFRESH_MINUTES = 180L
         const val MIN_SCAN_INTERVAL_MS = 10_000L
         const val MAX_SHORTCUTS = 1024
         val LAUNCHERS = setOf(

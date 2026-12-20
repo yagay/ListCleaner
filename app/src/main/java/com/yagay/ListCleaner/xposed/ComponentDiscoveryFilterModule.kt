@@ -22,15 +22,24 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** Secondary discovery barrier for Root-managed components. */
 internal class ComponentDiscoveryFilterModule(host: XposedHandlerHost) : XposedHandler(host) {
-    private enum class Surface(val action: String) {
+    internal enum class Surface(val action: String) {
         TILE("android.service.quicksettings.action.QS_TILE"),
         SHORTCUT("android.intent.action.CREATE_SHORTCUT"),
         WIDGET("android.appwidget.action.APPWIDGET_UPDATE")
     }
 
+    internal class PreparedDiscovery(
+        val surface: Surface,
+        val fallbackUserId: Int?,
+        val callerUid: Int,
+        val protectedComponents: Set<String>,
+    )
+
     @Volatile private var processName = ""
     @Volatile private var protectedComponents: Set<String> = emptySet()
     @Volatile private var managerAppId: Int = -1
+    internal var delegatedActivityHooks = false
+    internal var delegatedServiceHooks = false
 
     private val installedMethods = ConcurrentHashMap.newKeySet<String>()
     private val listResults = SafeListResultExtractor(::record)
@@ -54,6 +63,7 @@ internal class ComponentDiscoveryFilterModule(host: XposedHandlerHost) : XposedH
         val method = handle.executable as? Method ?: return false
         return when (handle.id) {
             PMS_HOOK_ID -> {
+                if (isDelegatedMethod(method.name)) return false
                 handle.replaceHook(discoveryQueryHooker(method))
                 installedMethods.add("PMS#${method.toGenericString()}")
                 true
@@ -66,6 +76,10 @@ internal class ComponentDiscoveryFilterModule(host: XposedHandlerHost) : XposedH
             else -> false
         }
     }
+
+    private fun isDelegatedMethod(methodName: String): Boolean =
+        (delegatedActivityHooks && "Activit" in methodName) ||
+            (delegatedServiceHooks && "Service" in methodName)
 
     override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
         processName = "system"
@@ -143,7 +157,8 @@ internal class ComponentDiscoveryFilterModule(host: XposedHandlerHost) : XposedH
                 .filter { method ->
                     !Modifier.isAbstract(method.modifiers) &&
                         !method.declaringClass.isInterface &&
-                        isDiscoveryQueryMethod(method)
+                        isDiscoveryQueryMethod(method) &&
+                        !isDelegatedMethod(method.name)
                 }
                 .distinctBy(Method::toGenericString)
                 .forEach { method ->
@@ -181,20 +196,38 @@ internal class ComponentDiscoveryFilterModule(host: XposedHandlerHost) : XposedH
         )
     }
 
-    private fun discoveryQueryHooker(method: Method) = XposedInterface.Hooker { chain ->
-        val intent = chain.args.firstOrNull { it is Intent } as? Intent ?: return@Hooker chain.proceed()
-        val surface = surfaceFor(method.name, intent) ?: return@Hooker chain.proceed()
+    internal fun prepareDiscoveryFilter(
+        method: Method,
+        chain: XposedInterface.Chain,
+        binderUid: Int = Binder.getCallingUid(),
+    ): PreparedDiscovery? {
+        val intent = chain.args.firstOrNull { it is Intent } as? Intent ?: return null
+        val surface = surfaceFor(method.name, intent) ?: return null
+        val policy = effectivePolicy()
+        if (policy.protectedComponents.isEmpty()) return null
         val callerUid = HookCallIdentity.packageManagerCallerUid(
             methodName = method.name,
             parameterTypeNames = method.parameterTypes.map { it.name },
             args = chain.args,
-            binderUid = Binder.getCallingUid(),
+            binderUid = binderUid,
         )
-        val policy = effectivePolicy()
-        if (ManagerIdentity.matches(callerUid, policy.managerAppId)) return@Hooker chain.proceed()
+        if (ManagerIdentity.matches(callerUid, policy.managerAppId)) return null
+        return PreparedDiscovery(surface, queryUserId(chain), callerUid, policy.protectedComponents)
+    }
 
+    internal fun filterPreparedResult(original: Any?, prepared: PreparedDiscovery): Any? =
+        filterResolveResult(
+            original = original,
+            surface = prepared.surface,
+            fallbackUserId = prepared.fallbackUserId,
+            callerUid = prepared.callerUid,
+            protectedComponents = prepared.protectedComponents,
+        )
+
+    private fun discoveryQueryHooker(method: Method) = XposedInterface.Hooker { chain ->
+        val prepared = prepareDiscoveryFilter(method, chain) ?: return@Hooker chain.proceed()
         val original = chain.proceed()
-        filterResolveResult(original, surface, queryUserId(chain), callerUid, policy.protectedComponents)
+        filterPreparedResult(original, prepared)
     }
 
     private fun surfaceFor(methodName: String, intent: Intent): Surface? {

@@ -12,7 +12,6 @@ import com.yagay.ListCleaner.domain.ObservedEntryCacheCodec
 import com.yagay.ListCleaner.domain.ObservedEntryRecord
 import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 
 /**
  * Persists runtime-observed entries via RemotePreferences when writable, or falls back to
@@ -27,9 +26,6 @@ internal class RemoteObservedEntryPersistence(
     private var remotePrefsReadOnly = false
     private val lastPublishedByScope = ConcurrentHashMap<String, String>()
     private val failureLimiter = HookDiagnosticRateLimiter(maxEventsPerWindow = 4, windowMillis = 60_000L)
-    private val executor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "ListCleaner-ObservedCache").apply { isDaemon = true }
-    }
 
     /**
      * Delta-style observations are isolated by kind so independent Xposed processes never race on
@@ -132,7 +128,7 @@ internal class RemoteObservedEntryPersistence(
         signature: String,
     ) {
         if (encoded.length > RuntimeCaptureContract.MAX_IPC_CHARS) return
-        executor.execute {
+        SharedBackgroundExecutor.execute {
             if (sendToProvider(RuntimeCaptureContract.OP_REPLACE_KIND, kind, userId, encoded)) {
                 lastPublishedByScope[scopeKey] = signature
             }
@@ -149,7 +145,7 @@ internal class RemoteObservedEntryPersistence(
         val digestKey = "merge:${kind.name}:$userId"
         val signature = contentSignature(entries)
         if (lastPublishedByScope[digestKey] == signature) return
-        executor.execute {
+        SharedBackgroundExecutor.execute {
             if (sendToProvider(RuntimeCaptureContract.OP_MERGE, kind, userId, encoded)) {
                 lastPublishedByScope[digestKey] = signature
             }
@@ -208,7 +204,7 @@ internal class RemoteObservedEntryPersistence(
     }
 
     fun shutdown() {
-        executor.shutdownNow()
+        // SharedBackgroundExecutor is shut down once by ListCleanerModule.onHotReloading().
     }
 
     private companion object {

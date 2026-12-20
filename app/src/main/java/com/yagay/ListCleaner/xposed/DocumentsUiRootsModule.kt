@@ -23,7 +23,6 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 
 /** Filters and orders recognized third-party Document Roots in DocumentsUI without changing providers,
  * system rows, separators, cross-profile slots, or the underlying files. The final sidebar
@@ -36,9 +35,6 @@ internal class DocumentsUiRootsModule(host: XposedHandlerHost) : XposedHandler(h
     @Volatile private var finalSidebarInstalled = false
     private val seen = ConcurrentHashMap<String, String>()
     private val providers = ConcurrentHashMap<String, ProviderInfo>()
-    private val worker = Executors.newSingleThreadExecutor { job ->
-        Thread(job, "ListCleaner-DocsUI").apply { isDaemon = true }
-    }
     private val preferences by lazy(LazyThreadSafetyMode.PUBLICATION) {
         getRemotePreferences(RuleRepository.REMOTE_PREFS)
     }
@@ -64,7 +60,6 @@ internal class DocumentsUiRootsModule(host: XposedHandlerHost) : XposedHandler(h
 
     override fun onHotReloading() {
         policy.stop()
-        worker.shutdownNow()
         persistence.shutdown()
     }
 
@@ -330,7 +325,7 @@ internal class DocumentsUiRootsModule(host: XposedHandlerHost) : XposedHandler(h
                     )
                 }
             }
-            if (observations.isNotEmpty()) worker.execute {
+            if (observations.isNotEmpty()) SharedBackgroundExecutor.execute {
                 if (persistence.merge(observations)) {
                     record("AUTHORITY_OBSERVED kind=DOCUMENT_ROOT count=" + observations.size)
                 }
@@ -483,7 +478,7 @@ internal class DocumentsUiRootsModule(host: XposedHandlerHost) : XposedHandler(h
         )
         val encoded = PickerRuntimeSnapshotCodec.encode(snapshot)
         if (encoded.isEmpty() || encoded.length > PickerRuntimeSnapshotCodec.MAX_CHARS) return
-        worker.execute {
+        SharedBackgroundExecutor.execute {
             runCatching {
                 preferences.edit().apply {
                     putString(PickerRuntimeSnapshotCodec.REMOTE_KEY, encoded)

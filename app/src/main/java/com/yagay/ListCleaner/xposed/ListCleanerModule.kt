@@ -140,6 +140,9 @@ class ListCleanerModule : XposedModule() {
     @Volatile private var coreEnabled = false
     @Volatile private var handlers: List<XposedModuleHandler> = emptyList()
     @Volatile private var handlerHost: XposedHandlerHost? = null
+    @Volatile private var discoveryFilterHandler: ComponentDiscoveryFilterModule? = null
+    @Volatile private var pmEntryFilterHandler: PackageManagerEntryFilterModule? = null
+    @Volatile private var shortcutSurfaceHandler: ShortcutSurfaceModule? = null
 
     private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (coreEnabled &&
@@ -155,6 +158,9 @@ class ListCleanerModule : XposedModule() {
 
     private fun buildHandlers(isSystemServer: Boolean, process: String): List<XposedModuleHandler> {
         val base = process.substringBefore(':')
+        discoveryFilterHandler = null
+        pmEntryFilterHandler = null
+        shortcutSurfaceHandler = null
         val host = XposedHandlerHost(
             api = this,
             preferencesProvider = { preferences },
@@ -168,11 +174,22 @@ class ListCleanerModule : XposedModule() {
         handlerHost = host
         val result = mutableListOf<XposedModuleHandler>()
         if (isSystemServer) {
+            val discovery = ComponentDiscoveryFilterModule(host).apply {
+                delegatedActivityHooks = true
+                delegatedServiceHooks = true
+            }
+            val pmEntry = PackageManagerEntryFilterModule(host, discovery).apply {
+                delegatedActivityHooks = true
+            }
+            val shortcutSurface = ShortcutSurfaceModule(host)
+            discoveryFilterHandler = discovery
+            pmEntryFilterHandler = pmEntry
+            shortcutSurfaceHandler = shortcutSurface
             result += ComponentStateGuardModule(host)
-            result += ComponentDiscoveryFilterModule(host)
-            result += PackageManagerEntryFilterModule(host)
+            result += discovery
+            result += pmEntry
             result += SystemManagerEntryFilterModule(host)
-            result += ShortcutSurfaceModule(host)
+            result += shortcutSurface
         } else {
             if (process == "system:ui" || process == SYSTEM_UI_PACKAGE || base in CHOOSER_HOST_PROCESSES) {
                 result += DirectShareConsistencyModule(host)
@@ -248,6 +265,7 @@ class ListCleanerModule : XposedModule() {
             listenerRegistered = false
         }
         resolverOrderCapture.shutdown()
+        SharedBackgroundExecutor.shutdown()
         record("HOT_RELOAD_RETIRING version=${BuildConfig.VERSION_CODE}")
         return true
     }
@@ -361,12 +379,17 @@ class ListCleanerModule : XposedModule() {
         }
     }
 
-    @Synchronized private fun pollPreferences() {
+    private fun pollPreferences() {
         if (runtimeTransportActive) return
         val now = SystemClock.elapsedRealtime()
         if (now < nextPreferencePoll) return
-        nextPreferencePoll = now + if (listenerRegistered) 10_000 else 2_000
-        refreshRulesSafely("query poll")
+        synchronized(this) {
+            if (runtimeTransportActive) return
+            val lockedNow = SystemClock.elapsedRealtime()
+            if (lockedNow < nextPreferencePoll) return
+            nextPreferencePoll = lockedNow + if (listenerRegistered) 10_000 else 2_000
+            refreshRulesSafely("query poll")
+        }
     }
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
@@ -886,14 +909,54 @@ class ListCleanerModule : XposedModule() {
         }
     }
 
+    private fun applyDelegatedActivityFilters(
+        result: Any?,
+        discoveryPrepared: ComponentDiscoveryFilterModule.PreparedDiscovery?,
+        entryPrepared: PackageManagerEntryFilterModule.PreparedEntryQuery?,
+    ): Any? {
+        var current = result
+        if (discoveryPrepared != null) {
+            current = runCatching {
+                discoveryFilterHandler?.filterPreparedResult(current, discoveryPrepared) ?: current
+            }.getOrDefault(current)
+        }
+        if (entryPrepared != null) {
+            current = runCatching {
+                pmEntryFilterHandler?.filterPreparedEntry(current, entryPrepared) ?: current
+            }.getOrDefault(current)
+        }
+        return current
+    }
+
     private fun queryHooker(layer: Layer) = XposedInterface.Hooker { chain ->
         val methodId = "$layer:${chain.executable}"
         val circuit = queryFaultCircuits.computeIfAbsent(methodId) { HookFailureCircuit() }
-        if (circuit.isDisabled() || queryInProgress.get() == true) return@Hooker chain.proceed()
-        val callerUid = if (layer == Layer.SYSTEM) Binder.getCallingUid() else -1
+        val isSystem = layer == Layer.SYSTEM
+        val queriedMethod = if (isSystem) chain.executable as? Method else null
+        val binderUid = if (isSystem) Binder.getCallingUid() else -1
+        if (isSystem && queriedMethod != null) {
+            val handled = shortcutSurfaceHandler?.tryHandleObservedDiscovery(queriedMethod, chain, binderUid)
+            if (handled != null && handled !== ShortcutSurfaceModule.UNHANDLED) {
+                return@Hooker handled
+            }
+        }
+        val discoveryPrepared = if (isSystem && queriedMethod != null) {
+            runCatching {
+                discoveryFilterHandler?.prepareDiscoveryFilter(queriedMethod, chain, binderUid)
+            }.getOrNull()
+        } else null
+        val entryPrepared = if (isSystem && queriedMethod != null) {
+            runCatching {
+                pmEntryFilterHandler?.prepareEntryQuery(queriedMethod, chain, binderUid)
+            }.getOrNull()
+        } else null
+        if (circuit.isDisabled() || queryInProgress.get() == true) {
+            return@Hooker applyDelegatedActivityFilters(chain.proceed(), discoveryPrepared, entryPrepared)
+        }
+        val callerUid = binderUid
         queryInProgress.set(true)
         try {
-            if (layer == Layer.SYSTEM) pollPreferences()
+            if (isSystem) pollPreferences()
             val original = if (layer == Layer.RESOLVER) {
                 val intentIndex = chain.args.indexOfFirst { it is Intent }
                 if (intentIndex >= 0) {
@@ -911,26 +974,25 @@ class ListCleanerModule : XposedModule() {
             // Binder identity can belong to a different user than the one queried.
             // Unknown system_server signatures fail open instead of borrowing another
             // Android profile's selection or ordering policy.
-            val queriedMethod = chain.executable as? Method
+            val method = queriedMethod ?: (chain.executable as? Method)
             val userContext = HookCallIdentity.queryUserContext(
-                layerIsSystem = layer == Layer.SYSTEM,
-                methodName = queriedMethod?.name,
-                parameterTypeNames = queriedMethod?.parameterTypes?.map { it.name }.orEmpty(),
+                layerIsSystem = isSystem,
+                methodName = method?.name,
+                parameterTypeNames = method?.parameterTypes?.map { it.name }.orEmpty(),
                 args = chain.args.toList(),
                 binderUid = callerUid,
                 processUid = Process.myUid(),
             )
             val targetUserId = userContext.targetUserId
             if (targetUserId == null) {
-                val method = chain.executable as? Method
                 diagnostic(
                     "FILTER_SKIP layer=$layer reason=unknown_query_user callerUid=$callerUid " +
                         "method=${method?.name} signature=${method?.parameterTypes?.joinToString(",") { it.name }} " +
                         "args=${chain.args.map { if (it is Int || it is Long || it is Boolean) it else it?.javaClass?.simpleName }}"
                 )
-                return@Hooker original
+                return@Hooker applyDelegatedActivityFilters(original, discoveryPrepared, entryPrepared)
             }
-            if (layer == Layer.SYSTEM && targetUserId != 0 &&
+            if (isSystem && targetUserId != 0 &&
                 targetUserId !in policies.otherUsers) {
                 diagnostic(
                     "PROFILE_POLICY_MISSING userId=$targetUserId callerUid=$callerUid " +
@@ -953,7 +1015,7 @@ class ListCleanerModule : XposedModule() {
             }
             activeQueryUserContext.set(userContext)
             activeQuerySnapshot.set(userPolicy)
-            try {
+            val filtered = try {
                 processQuery(chain, original, layer, callerUid).also { circuit.recordSuccess() }
             } catch (failure: Throwable) {
                 if (circuit.recordFailure()) {
@@ -962,6 +1024,7 @@ class ListCleanerModule : XposedModule() {
                 diagnostic("FILTER_FAILED layer=$layer error=${failure.javaClass.name}; keeping original")
                 original
             }
+            applyDelegatedActivityFilters(filtered, discoveryPrepared, entryPrepared)
         } finally {
             activeQuerySnapshot.remove()
             activeQueryUserContext.remove()
