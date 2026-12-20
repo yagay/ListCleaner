@@ -42,7 +42,8 @@ internal fun SettingsScanControls(vm: MainViewModel) {
         ) { UiPreferencesStore.write(context, current.copy(scanMode = it)) }
         if (current.scanMode == UiScanMode.SMART) {
             SettingsSlider(
-                stringResource(R.string.settings_cache_minutes), current.scanCacheMinutes, 1, 60
+                stringResource(R.string.settings_cache_minutes), current.scanCacheMinutes, 1, 60,
+                suffix = stringResource(R.string.lc_minutes_suffix),
             ) { UiPreferencesRuntime.apply(UiPreferencesRuntime.current.copy(scanCacheMinutes = it)) }
         }
         SettingsSlider(stringResource(R.string.lc_retry_seconds), current.scanRetrySeconds, 10, 180, suffix = "s") {
