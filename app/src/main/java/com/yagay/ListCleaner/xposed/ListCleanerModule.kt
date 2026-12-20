@@ -662,19 +662,11 @@ class ListCleanerModule : XposedModule() {
             }
             resolvedClasses++
             runCatching {
-                val methods = clazz.declaredMethods.filter { method ->
-                    method.name == "processSortedList" && method.parameterTypes.size == 2 &&
-                        method.parameterTypes[0] == List::class.java &&
-                        method.parameterTypes[1] == Boolean::class.javaPrimitiveType
-                }
+                val methods = clazz.declaredMethods.filter(::isProcessSortedListMethod)
                 if (methods.isEmpty()) {
-                    val inherited = ReflectionAccess.hierarchyMethods(clazz).any { method ->
-                        method.name == "processSortedList" && method.parameterTypes.size == 2 &&
-                            method.parameterTypes[0] == List::class.java &&
-                            method.parameterTypes[1] == Boolean::class.javaPrimitiveType
-                    }
+                    val inherited = ReflectionAccess.hierarchyMethods(clazz).any(::isProcessSortedListMethod)
                     if (!inherited) {
-                        record("ORDER_METHOD_UNAVAILABLE class=$name signature=processSortedList_List_boolean")
+                        record("ORDER_METHOD_UNAVAILABLE class=$name signature=processSortedList_List[_boolean]")
                     }
                 }
                 methods.forEach { method ->
@@ -710,6 +702,15 @@ class ListCleanerModule : XposedModule() {
         }.onFailure { record("ORDER_HOOK_FAILED stage=alpha error=${it.javaClass.name}") }
         recordOrderingCapability()
     }
+
+    private fun isProcessSortedListMethod(method: Method): Boolean =
+        method.name == "processSortedList" && (
+            (method.parameterTypes.size == 2 &&
+                method.parameterTypes[0] == List::class.java &&
+                method.parameterTypes[1] == Boolean::class.javaPrimitiveType) ||
+                (method.parameterTypes.size == 1 &&
+                    method.parameterTypes[0] == List::class.java)
+            )
 
     private fun recordOrderingCapability() = record("ORDER_CAPABILITY ranked=${installedMethods.any { it.startsWith("ORDER#") }} alphaBoundary=${installedMethods.any { it.startsWith("ALPHA#") }} hits=${orderingHits.get()}")
 
