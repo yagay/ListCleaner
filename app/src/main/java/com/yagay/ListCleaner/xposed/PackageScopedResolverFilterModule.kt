@@ -40,6 +40,13 @@ class PackageScopedResolverFilterModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        val base = processName.substringBefore(':')
+        if (param.isSystemServer ||
+            (processName != "system:ui" && processName != "com.android.systemui" && base !in RESOLVER_PACKAGES)
+        ) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
 

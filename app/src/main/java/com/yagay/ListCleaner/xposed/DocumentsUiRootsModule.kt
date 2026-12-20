@@ -54,6 +54,10 @@ class DocumentsUiRootsModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        if (param.isSystemServer || processName.substringBefore(':') !in UI_PACKAGES) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
     override fun onHotReloading(param: HotReloadingParam): Boolean = false
@@ -86,12 +90,15 @@ class DocumentsUiRootsModule : XposedModule() {
                     }
                 }
         }
+        var resolvedCacheClasses = 0
+        val missingCacheClasses = mutableListOf<String>()
         CACHE_CLASSES.forEach { className ->
             val klass = runCatching { Class.forName(className, false, param.classLoader) }.getOrNull()
             if (klass == null) {
-                record("CACHE_CLASS_MISSING name=$className")
+                missingCacheClasses += className
                 return@forEach
             }
+            resolvedCacheClasses++
             ReflectionAccess.hierarchyMethods(klass)
                 .filter {
                     it.name in ROOT_METHODS && !Modifier.isStatic(it.modifiers) &&
@@ -111,6 +118,11 @@ class DocumentsUiRootsModule : XposedModule() {
                         record("HOOK_FAILED method=" + key + " error=" + it.javaClass.name)
                     }
                 }
+        }
+        if (resolvedCacheClasses == 0) {
+            missingCacheClasses.forEach { className ->
+                record("CACHE_CLASS_MISSING name=$className")
+            }
         }
         if (count > 0) {
             policy.start()

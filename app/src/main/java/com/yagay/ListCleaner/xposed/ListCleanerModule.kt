@@ -146,6 +146,16 @@ class ListCleanerModule : XposedModule() {
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
         systemServer = param.isSystemServer
+        val base = processName.substringBefore(':')
+        if (!systemServer &&
+            processName != "system:ui" &&
+            processName != SYSTEM_UI_PACKAGE &&
+            base != FRAMEWORK_PACKAGE &&
+            base != INTENT_RESOLVER_PACKAGE
+        ) {
+            detach()
+            return
+        }
         record("MODULE_LOADED version=${BuildConfig.VERSION_CODE} systemServer=$systemServer frameworkLog=direct-api")
     }
 
@@ -262,13 +272,13 @@ class ListCleanerModule : XposedModule() {
     }
 
     override fun onPackageReady(param: PackageReadyParam) {
-        record("PACKAGE_READY package=${param.packageName} loader=${param.classLoader.javaClass.name}")
         if (systemServer) {
             if (!listenerRegistered) initializePreferences()
             return
         }
-        initializePreferences()
         if (param.packageName == FRAMEWORK_PACKAGE || param.packageName == INTENT_RESOLVER_PACKAGE) {
+            record("PACKAGE_READY package=${param.packageName} loader=${param.classLoader.javaClass.name}")
+            initializePreferences()
             installResolverClientHooks(param.classLoader)
         } else if (param.packageName == SYSTEM_SCOPE_PACKAGE) {
             record("PACKAGE_READY_SKIP package=${param.packageName} reason=system_scope_pseudo_process")
@@ -507,19 +517,36 @@ class ListCleanerModule : XposedModule() {
     }
 
     private fun installFinalOrderingHooks(loader: ClassLoader) {
-        listOf("com.android.internal.app.ResolverListAdapter", "com.android.internal.app.ChooserListAdapter",
-            "com.android.intentresolver.ResolverListAdapter", "com.android.intentresolver.ChooserListAdapter").forEach { name ->
+        val candidates = listOf(
+            "com.android.internal.app.ResolverListAdapter",
+            "com.android.internal.app.ChooserListAdapter",
+            "com.android.intentresolver.ResolverListAdapter",
+            "com.android.intentresolver.ChooserListAdapter",
+        )
+        var resolvedClasses = 0
+        val missingClasses = mutableListOf<String>()
+        candidates.forEach { name ->
             val clazz = runCatching { Class.forName(name, false, loader) }.getOrElse {
-                record("ORDER_CLASS_UNAVAILABLE class=$name")
+                missingClasses += name
                 return@forEach
             }
+            resolvedClasses++
             runCatching {
                 val methods = clazz.declaredMethods.filter { method ->
                     method.name == "processSortedList" && method.parameterTypes.size == 2 &&
                         method.parameterTypes[0] == List::class.java &&
                         method.parameterTypes[1] == Boolean::class.javaPrimitiveType
                 }
-                if (methods.isEmpty()) record("ORDER_METHOD_UNAVAILABLE class=$name signature=processSortedList_List_boolean")
+                if (methods.isEmpty()) {
+                    val inherited = ReflectionAccess.hierarchyMethods(clazz).any { method ->
+                        method.name == "processSortedList" && method.parameterTypes.size == 2 &&
+                            method.parameterTypes[0] == List::class.java &&
+                            method.parameterTypes[1] == Boolean::class.javaPrimitiveType
+                    }
+                    if (!inherited) {
+                        record("ORDER_METHOD_UNAVAILABLE class=$name signature=processSortedList_List_boolean")
+                    }
+                }
                 methods.forEach { method ->
                     val key = "ORDER#${method.toGenericString()}"
                     if (installedMethods.add(key)) {
@@ -533,6 +560,9 @@ class ListCleanerModule : XposedModule() {
                     }
                 }
             }.onFailure { record("ORDER_DISCOVERY_FAILED class=$name error=${it.javaClass.name}") }
+        }
+        if (resolvedClasses == 0) {
+            missingClasses.forEach { name -> record("ORDER_CLASS_UNAVAILABLE class=$name") }
         }
         runCatching {
             val method = Class.forName("android.widget.BaseAdapter", false, loader)
@@ -935,9 +965,12 @@ class ListCleanerModule : XposedModule() {
                 if (!applied) return original
                 runtimeTransportActive = true
                 appliedRuntimeRevision = completed.revision
+                val updatedUserId = activeQueryUserContext.get()?.targetUserId ?: 0
+                val updatedPrimary = policies.primary
+                activeQuerySnapshot.set(snapshotForUser(updatedUserId))
                 record(
                     "CONFIG_PUSH_APPLIED uid=$callerUid transfer=${completed.id} revision=${completed.revision} " +
-                        "digest=${completed.digest} rules=${snapshot.configured.size}"
+                        "digest=${completed.digest} rules=${updatedPrimary.configured.size}"
                 )
             }
             null -> Unit
@@ -947,7 +980,7 @@ class ListCleanerModule : XposedModule() {
             }
         }
 
-        val applied = snapshot
+        val applied = policies.primary
         val digestMatches = expectedDigest == null || applied.digest == expectedDigest
         if (
             ManagerIdentity.matches(callerUid, applied.managerAppId) &&

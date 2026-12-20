@@ -49,13 +49,17 @@ class SettingsEntryAuthorityModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        if (param.isSystemServer || processName != SETTINGS_PACKAGE) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
     override fun onPackageReady(param: PackageReadyParam) {
-        if (param.packageName != SETTINGS_PACKAGE) return
+        if (param.packageName != SETTINGS_PACKAGE || processName != SETTINGS_PACKAGE) return
         var installed = 0
         installed += installVpnHooks(param.classLoader)
         installed += installLegacyAutofillHooks(param.classLoader)
@@ -80,14 +84,20 @@ class SettingsEntryAuthorityModule : XposedModule() {
             Class.forName("com.android.settings.SettingsActivity", false, classLoader)
         }.getOrNull() ?: return 0
         var installed = 0
-        methods(settings).filter { method ->
-            (method.name == "onCreate" && method.parameterTypes.toList() ==
-                listOf(Bundle::class.java)) ||
-            (method.name == "onNewIntent" && method.parameterTypes.toList() ==
-                listOf(Intent::class.java))
-        }.forEach { method ->
+        // Hook only the nearest concrete override on SettingsActivity instead of every
+        // superclass Activity/ComponentActivity/FragmentActivity method.
+        val targets = listOfNotNull(
+            methods(settings).firstOrNull { method ->
+                method.name == "onCreate" && method.parameterTypes.toList() == listOf(Bundle::class.java)
+            },
+            methods(settings).firstOrNull { method ->
+                method.name == "onNewIntent" && method.parameterTypes.toList() == listOf(Intent::class.java)
+            },
+        )
+        targets.forEach { method ->
             if (install(method, A11Y_SUBPAGE_CAPTURE_ID, XposedInterface.Hooker { chain ->
                 val result = chain.proceed()
+                if (!RuntimeDiagnosticState.enabled) return@Hooker result
                 runCatching {
                     val activity = chain.thisObject as? Activity ?: return@runCatching
                     val name = activity.javaClass.name
@@ -109,6 +119,7 @@ class SettingsEntryAuthorityModule : XposedModule() {
                 method.parameterTypes.firstOrNull() == String::class.java
         }.forEach { method ->
             if (install(method, A11Y_PREF_PANEL_CAPTURE_ID, XposedInterface.Hooker { chain ->
+                if (!RuntimeDiagnosticState.enabled) return@Hooker chain.proceed()
                 runCatching {
                     val activity = chain.thisObject as? Activity
                     val source = activity?.javaClass?.name.orEmpty()

@@ -64,6 +64,12 @@ class EmbeddedDirectShareModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        if (param.isSystemServer ||
+            EmbeddedDirectShareProfiles.matching(processName.substringBefore(':')).isEmpty()
+        ) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
 
@@ -72,11 +78,11 @@ class EmbeddedDirectShareModule : XposedModule() {
     override fun onPackageReady(param: PackageReadyParam) {
         val profiles = EmbeddedDirectShareProfiles.matching(param.packageName)
         if (profiles.isEmpty()) return
-        policyProvider.start()
-        profiles.forEach { profile -> installProfileHooks(profile, param.classLoader) }
+        val anyInstalled = profiles.any { profile -> installProfileHooks(profile, param.classLoader) > 0 }
+        if (anyInstalled || installedMethods.isNotEmpty()) policyProvider.start()
     }
 
-    private fun installProfileHooks(profile: EmbeddedDirectShareHostProfile, classLoader: ClassLoader) {
+    private fun installProfileHooks(profile: EmbeddedDirectShareHostProfile, classLoader: ClassLoader): Int {
         var installed = 0
         var availableClasses = 0
         profile.adapterClasses.forEach { className ->
@@ -111,6 +117,7 @@ class EmbeddedDirectShareModule : XposedModule() {
             "PROFILE_READY profile=${profile.id} classes=$availableClasses newHooks=$installed " +
                 "totalHooks=${installedMethods.size}"
         )
+        return installed
     }
 
     private fun matchesRefreshSignature(profile: EmbeddedDirectShareHostProfile, method: Method): Boolean {

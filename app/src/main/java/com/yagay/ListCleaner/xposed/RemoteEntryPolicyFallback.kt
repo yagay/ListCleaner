@@ -48,6 +48,9 @@ internal class RemoteEntryPolicyFallback(
 
     @Synchronized
     private fun refresh(reason: String) {
+        if (reason == "preference changed" && RuntimeComponentPolicy.snapshot().authoritative) {
+            return
+        }
         runCatching {
             val encoded = preferences.getString(RuleRepository.KEY_CONFIG, null)
             if (encoded == null) {

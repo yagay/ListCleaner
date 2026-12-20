@@ -44,6 +44,10 @@ class NfcPaymentModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        if (param.isSystemServer || processName.substringBefore(':') != NFC_PACKAGE) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
 

@@ -61,6 +61,10 @@ class PackageManagerEntryFilterModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        if (!param.isSystemServer) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
 
@@ -195,8 +199,10 @@ class PackageManagerEntryFilterModule : XposedModule() {
         val priorities = policy.priorities(spec.kind)
         if (selected.isEmpty() && priorities.isEmpty()) return@Hooker chain.proceed()
 
-        val callerProcess = callerProcessName(binderPid)
         val ordinaryCaller = FilterPolicy.ordinaryAppCaller(callerUid)
+        val callerProcess = if (!ordinaryCaller || RuntimeDiagnosticState.enabled) {
+            callerProcessName(binderPid)
+        } else null
         val privilegedConfigurationUi = !ordinaryCaller && isExternalConfigurationUiCaller(binderPid, callerProcess)
         val packageManagerIsAuthority = spec.kind.entryAuthority() == EntryAuthority.PACKAGE_MANAGER
         val mayFilterPrivilegedUi = privilegedConfigurationUi && packageManagerIsAuthority

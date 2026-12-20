@@ -60,6 +60,13 @@ class DirectShareConsistencyModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        val base = processName.substringBefore(':')
+        if (param.isSystemServer ||
+            (processName != "system:ui" && processName != "com.android.systemui" && base !in CHOOSER_HOST_PACKAGES)
+        ) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
 
@@ -74,11 +81,14 @@ class DirectShareConsistencyModule : XposedModule() {
 
     private fun installChooserHooks(classLoader: ClassLoader) {
         var installed = 0
+        var resolvedClasses = 0
+        val missingClasses = mutableListOf<String>()
         CHOOSER_CLASSES.forEach { className ->
             val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrElse {
-                record("CHOOSER_CLASS_UNAVAILABLE class=$className")
+                missingClasses += className
                 return@forEach
             }
+            resolvedClasses++
             ReflectionAccess.hierarchyMethods(clazz)
                 .filter(::isDirectShareDeliveryMethod)
                 .distinctBy(Method::toGenericString)
@@ -96,16 +106,22 @@ class DirectShareConsistencyModule : XposedModule() {
                     }
                 }
         }
+        if (resolvedClasses == 0) {
+            missingClasses.forEach { record("CHOOSER_CLASS_UNAVAILABLE class=$it") }
+        }
         record("HOOKS_READY new=$installed total=${installedMethods.size}")
     }
 
     private fun installChooserGridHooks(classLoader: ClassLoader) {
         var installed = 0
+        var resolvedClasses = 0
+        val missingClasses = mutableListOf<String>()
         GRID_ADAPTER_CLASSES.forEach { className ->
             val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrElse {
-                record("GRID_CLASS_UNAVAILABLE class=$className")
+                missingClasses += className
                 return@forEach
             }
+            resolvedClasses++
             ReflectionAccess.hierarchyMethods(clazz)
                 .filter { method ->
                     method.name == "bindItemGroupViewHolder" &&
@@ -126,6 +142,9 @@ class DirectShareConsistencyModule : XposedModule() {
                         record("GRID_HOOK_FAILED method=${method.toGenericString()} error=${it.javaClass.name}")
                     }
                 }
+        }
+        if (resolvedClasses == 0) {
+            missingClasses.forEach { record("GRID_CLASS_UNAVAILABLE class=$it") }
         }
         record("GRID_HOOKS_READY new=$installed total=${installedMethods.size}")
     }

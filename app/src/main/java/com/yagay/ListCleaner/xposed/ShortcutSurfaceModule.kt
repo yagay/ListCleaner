@@ -65,6 +65,10 @@ class ShortcutSurfaceModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        if (!param.isSystemServer) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
 
@@ -84,7 +88,12 @@ class ShortcutSurfaceModule : XposedModule() {
             val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrNull()
                 ?: return@forEach
             val methods = ReflectionAccess.hierarchyMethods(clazz)
-                .filter { it.name == "getShortcuts" && List::class.java.isAssignableFrom(it.returnType) }
+                .filter {
+                    !Modifier.isAbstract(it.modifiers) &&
+                        !it.declaringClass.isInterface &&
+                        it.name == "getShortcuts" &&
+                        List::class.java.isAssignableFrom(it.returnType)
+                }
                 .distinctBy(Method::toGenericString)
                 .toList()
             discovered += methods.size
@@ -155,7 +164,9 @@ class ShortcutSurfaceModule : XposedModule() {
             val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrNull() ?: return@forEach
             ReflectionAccess.hierarchyMethods(clazz)
                 .filter { method ->
-                    method.name == "getShareTargets" &&
+                    !Modifier.isAbstract(method.modifiers) &&
+                        !method.declaringClass.isInterface &&
+                        method.name == "getShareTargets" &&
                         (List::class.java.isAssignableFrom(method.returnType) || method.returnType.name.endsWith("ParceledListSlice"))
                 }
                 .distinctBy(Method::toGenericString)

@@ -47,6 +47,10 @@ class LauncherShortcutObserverModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        if (param.isSystemServer || processName.substringBefore(':') !in LAUNCHERS) {
+            detach()
+            return
+        }
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean = false
@@ -106,15 +110,19 @@ class LauncherShortcutObserverModule : XposedModule() {
         record("OBSERVER_READY launcher=${context.packageName}")
     }
 
+    private var pendingRefresh: java.util.concurrent.ScheduledFuture<*>? = null
+
+    @Synchronized
     private fun refreshSoon() {
-        if (!worker.isShutdown) worker.execute {
-            // Coalesce frequent callbacks without blocking launcher/UI threads.
-            if (System.currentTimeMillis() - lastScan >= MIN_SCAN_INTERVAL_MS) {
-                val context = currentApplication()
-                val launcher = context?.getSystemService(LauncherApps::class.java)
-                if (context != null && launcher != null) scan(context, launcher)
-            }
-        }
+        if (worker.isShutdown) return
+        pendingRefresh?.cancel(false)
+        val elapsed = System.currentTimeMillis() - lastScan
+        val delayMs = (MIN_SCAN_INTERVAL_MS - elapsed).coerceAtLeast(1_500L)
+        pendingRefresh = worker.schedule({
+            val context = currentApplication()
+            val launcher = context?.getSystemService(LauncherApps::class.java)
+            if (context != null && launcher != null) scan(context, launcher)
+        }, delayMs, TimeUnit.MILLISECONDS)
     }
 
     @Volatile private var lastScan: Long = 0L
@@ -214,8 +222,8 @@ class LauncherShortcutObserverModule : XposedModule() {
 
     private companion object {
         const val TAG = "ListCleaner.LauncherObserver"
-        const val REFRESH_MINUTES = 4L
-        const val MIN_SCAN_INTERVAL_MS = 4_000L
+        const val REFRESH_MINUTES = 60L
+        const val MIN_SCAN_INTERVAL_MS = 10_000L
         const val MAX_SHORTCUTS = 1024
         val LAUNCHERS = setOf(
             "com.android.launcher", "com.android.launcher3",

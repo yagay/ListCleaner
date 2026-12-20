@@ -46,6 +46,10 @@ class ComponentStateGuardModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        if (!param.isSystemServer) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
 

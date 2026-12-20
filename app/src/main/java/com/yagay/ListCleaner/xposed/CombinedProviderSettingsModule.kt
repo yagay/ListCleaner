@@ -37,13 +37,17 @@ class CombinedProviderSettingsModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        if (param.isSystemServer || processName != SETTINGS_PACKAGE) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
     override fun onPackageReady(param: PackageReadyParam) {
-        if (param.packageName != SETTINGS_PACKAGE) return
+        if (param.packageName != SETTINGS_PACKAGE || processName != SETTINGS_PACKAGE) return
         var installed = 0
         COMBINED_INFO_CLASSES.forEach { className ->
             val clazz = runCatching { Class.forName(className, false, param.classLoader) }.getOrNull()

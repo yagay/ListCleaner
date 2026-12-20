@@ -40,12 +40,19 @@ class RoleControllerModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        if (param.isSystemServer || !looksLikeRoleController(processName.substringBefore(':'))) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
+    private val missingLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+
     override fun onPackageReady(param: PackageReadyParam) {
+        if (!looksLikeRoleController(param.packageName)) return
         var installed = 0
         ROLE_MODEL_CLASSES.forEach { className ->
             val clazz = runCatching { Class.forName(className, false, param.classLoader) }.getOrNull()
@@ -73,7 +80,7 @@ class RoleControllerModule : XposedModule() {
         if (installed > 0) {
             policyProvider.start()
             record("HOOKS_READY package=${param.packageName} new=$installed total=${installedMethods.size}")
-        } else if (looksLikeRoleController(param.packageName)) {
+        } else if (installedMethods.isEmpty() && missingLogged.compareAndSet(false, true)) {
             record("ROLE_MODEL_UNAVAILABLE package=${param.packageName} tried=${ROLE_MODEL_CLASSES.joinToString(",")}")
         }
     }

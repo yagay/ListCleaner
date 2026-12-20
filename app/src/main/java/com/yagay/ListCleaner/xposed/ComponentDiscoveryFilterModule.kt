@@ -49,6 +49,10 @@ class ComponentDiscoveryFilterModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
+        if (!param.isSystemServer) {
+            detach()
+            return
+        }
         record("MODULE_LOADED")
     }
 
@@ -70,6 +74,18 @@ class ComponentDiscoveryFilterModule : XposedModule() {
     @Synchronized
     private fun refreshPolicy(reason: String) {
         runCatching {
+            val runtime = RuntimeComponentPolicy.snapshot()
+            if (reason == "preference changed" && runtime.authoritative) {
+                protectedComponents = runtime.protectedComponents
+                managerAppId = runtime.managerAppId
+                if (RuntimeDiagnosticState.enabled) {
+                    record(
+                        "POLICY_READ reason=$reason protected=${protectedComponents.size} " +
+                            "managerAppId=$managerAppId runtimeAuthoritative=true"
+                    )
+                }
+                return@runCatching
+            }
             val config = preferences.getString(RuleRepository.KEY_CONFIG, null)?.let { encoded ->
                 if (encoded.length > RuleRepository.MAX_BACKUP_CHARS) return@let null
                 configJson.decodeFromString(ModuleConfig.serializer(), encoded)
@@ -85,7 +101,7 @@ class ComponentDiscoveryFilterModule : XposedModule() {
             managerAppId = config?.managerAppId ?: -1
             record(
                 "POLICY_READ reason=$reason protected=${protectedComponents.size} " +
-                    "managerAppId=$managerAppId runtimeAuthoritative=${RuntimeComponentPolicy.snapshot().authoritative}"
+                    "managerAppId=$managerAppId runtimeAuthoritative=${runtime.authoritative}"
             )
         }.onFailure { Log.e(TAG, "Unable to refresh discovery policy; keeping previous snapshot", it) }
     }

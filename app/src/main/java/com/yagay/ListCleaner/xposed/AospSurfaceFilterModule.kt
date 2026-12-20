@@ -36,7 +36,15 @@ class AospSurfaceFilterModule : XposedModule() {
     }
     @Volatile private var profiles: Map<Int, SurfaceFilterConfig> = emptyMap()
     @Volatile private var process = ""
-    override fun onModuleLoaded(param: ModuleLoadedParam) { process = param.processName }
+    override fun onModuleLoaded(param: ModuleLoadedParam) {
+        process = param.processName
+        if (param.isSystemServer ||
+            (process != "com.android.systemui" && process != "com.android.settings")
+        ) {
+            detach()
+            return
+        }
+    }
     override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
     override fun onPackageReady(param: PackageReadyParam) {
@@ -130,6 +138,7 @@ class AospSurfaceFilterModule : XposedModule() {
             // Legacy LAUNCHER_DRAWER / LAUNCHER_PREDICTIONS / RECENTS rules stay
             // serialized for old backups, but no runtime hooks consume them.
             "com.android.settings" -> {
+                if (process != "com.android.settings") return
                 initRules()
                 // AOSP ManageApplications.ApplicationsAdapter receives both
                 // synchronous rebuild results and async onRebuildComplete callbacks.
