@@ -16,8 +16,6 @@ import com.yagay.ListCleaner.domain.ObservedEntryRecord
 import com.yagay.ListCleaner.domain.SyntheticEntryKeys
 import com.yagay.ListCleaner.domain.directShareFilteredIndices
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.lang.reflect.Method
@@ -26,7 +24,7 @@ import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /** Keeps Direct Share consistent with the ordinary Share resolver in the Chooser process. */
-class DirectShareConsistencyModule : XposedModule() {
+internal class DirectShareConsistencyModule(host: XposedHandlerHost) : XposedHandler(host) {
     private data class ParsedTarget(
         val packageName: String?,
         val rule: ComponentRule?,
@@ -55,22 +53,44 @@ class DirectShareConsistencyModule : XposedModule() {
             kinds = setOf(IntentKind.DIRECT_SHARE),
             includePriorities = true,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        val base = processName.substringBefore(':')
-        if (param.isSystemServer ||
-            (processName != "system:ui" && processName != "com.android.systemui" && base !in CHOOSER_HOST_PACKAGES)
-        ) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
+    override fun onHotReloading() {
+        policyProvider.stop()
+        observedPersistence.shutdown()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        return when (handle.id) {
+            HOOK_ID -> {
+                handle.replaceHook(directShareHooker())
+                installedMethods.add(method.toGenericString())
+                true
+            }
+            GRID_HOOK_ID -> {
+                handle.replaceHook(gridRowHooker())
+                installedMethods.add("grid#${method.toGenericString()}")
+                true
+            }
+            else -> false
+        }
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = host.processName
+        policyProvider.start()
+        classLoaders.forEach { loader ->
+            installChooserHooks(loader)
+            installChooserGridHooks(loader)
+        }
+    }
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (param.packageName !in CHOOSER_HOST_PACKAGES) return

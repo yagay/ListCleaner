@@ -8,15 +8,13 @@ import com.yagay.ListCleaner.domain.EntryAuthority
 import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.runtimeDefinition
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
 
 /** Filters package-level Android RoleController candidate lists for supported List Cleaner kinds. */
-class RoleControllerModule : XposedModule() {
+internal class RoleControllerModule(host: XposedHandlerHost) : XposedHandler(host) {
     @Volatile private var processName = ""
     private val installedMethods = ConcurrentHashMap.newKeySet<String>()
 
@@ -29,6 +27,7 @@ class RoleControllerModule : XposedModule() {
             kinds = ROLE_KINDS,
             includePriorities = true,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
     private val authorityWriter by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -40,22 +39,40 @@ class RoleControllerModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        if (param.isSystemServer || !looksLikeRoleController(processName.substringBefore(':'))) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
+    override fun onHotReloading() {
+        policyProvider.stop()
+        runtimeCapture.shutdown()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        if (handle.id != HOOK_ID) return false
+        handle.replaceHook(qualifyingPackagesHooker())
+        installedMethods.add(method.toGenericString())
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = host.processName
+        val pkg = processName.substringBefore(':')
+        if (!looksLikeRoleController(pkg)) return
+        classLoaders.forEach { installHooks(it, pkg) }
+        if (installedMethods.isNotEmpty()) policyProvider.start()
+    }
 
     private val missingLogged = java.util.concurrent.atomic.AtomicBoolean(false)
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (!looksLikeRoleController(param.packageName)) return
+        installHooks(param.classLoader, param.packageName)
+    }
+
+    private fun installHooks(classLoader: ClassLoader, packageName: String) {
         var installed = 0
         ROLE_MODEL_CLASSES.forEach { className ->
-            val clazz = runCatching { Class.forName(className, false, param.classLoader) }.getOrNull()
+            val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrNull()
                 ?: return@forEach
             clazz.declaredMethods.asSequence()
                 .filter(::isQualifyingPackagesMethod)
@@ -67,11 +84,11 @@ class RoleControllerModule : XposedModule() {
                         method.isAccessible = true
                         hook(method).setId(HOOK_ID).intercept(qualifyingPackagesHooker())
                         installed++
-                        record("HOOK_INSTALLED package=${param.packageName} class=$className method=$key")
+                        record("HOOK_INSTALLED package=$packageName class=$className method=$key")
                     }.onFailure {
                         installedMethods.remove(key)
                         record(
-                            "HOOK_FAILED package=${param.packageName} class=$className method=$key " +
+                            "HOOK_FAILED package=$packageName class=$className method=$key " +
                                 "error=${it.javaClass.name} message=${it.message?.take(160) ?: "none"}"
                         )
                     }
@@ -79,9 +96,9 @@ class RoleControllerModule : XposedModule() {
         }
         if (installed > 0) {
             policyProvider.start()
-            record("HOOKS_READY package=${param.packageName} new=$installed total=${installedMethods.size}")
+            record("HOOKS_READY package=$packageName new=$installed total=${installedMethods.size}")
         } else if (installedMethods.isEmpty() && missingLogged.compareAndSet(false, true)) {
-            record("ROLE_MODEL_UNAVAILABLE package=${param.packageName} tried=${ROLE_MODEL_CLASSES.joinToString(",")}")
+            record("ROLE_MODEL_UNAVAILABLE package=$packageName tried=${ROLE_MODEL_CLASSES.joinToString(",")}")
         }
     }
 

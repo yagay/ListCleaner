@@ -1,7 +1,6 @@
 package com.yagay.ListCleaner.xposed
 
 import android.content.ComponentName
-import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.Process
@@ -10,8 +9,6 @@ import com.yagay.ListCleaner.data.PersistentComponentState
 import com.yagay.ListCleaner.data.RuleRepository
 import com.yagay.ListCleaner.domain.FilterPolicy
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.lang.reflect.Method
@@ -25,7 +22,7 @@ import java.util.concurrent.ConcurrentHashMap
  * This module keeps ListCleaner's persisted disabled policy authoritative by rejecting attempts
  * from ordinary app UIDs to switch protected components back to DEFAULT or ENABLED.
  */
-class ComponentStateGuardModule : XposedModule() {
+internal class ComponentStateGuardModule(host: XposedHandlerHost) : XposedHandler(host) {
     @Volatile
     private var processName = ""
 
@@ -38,27 +35,9 @@ class ComponentStateGuardModule : XposedModule() {
         getRemotePreferences(RuleRepository.REMOTE_PREFS)
     }
 
-    private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == null || key == PersistentComponentState.REMOTE_KEY) {
-            refreshProtectedComponents("preference changed")
-        }
-    }
-
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        if (!param.isSystemServer) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
-
-    /**
-     * This entry is intentionally not hot-reloaded. Component-state hooks live in system_server;
-     * a framework restart gives the new guard a clean, deterministic install while the existing
-     * ListCleaner resolver entry may continue to support hot reload independently.
-     */
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
         processName = "system"
@@ -66,11 +45,29 @@ class ComponentStateGuardModule : XposedModule() {
         installHooks(param.classLoader)
     }
 
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        val hooker = when (handle.id) {
+            SINGLE_HOOK_ID -> singleSettingHooker(method)
+            BATCH_HOOK_ID -> batchSettingHooker(method)
+            else -> return false
+        }
+        handle.replaceHook(hooker)
+        installedMethods.add(method.toGenericString())
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = "system"
+        initializePreferences()
+        classLoaders.forEach(::installHooks)
+    }
+
     private fun initializePreferences() {
-        runCatching {
-            preferences.registerOnSharedPreferenceChangeListener(preferenceListener)
-        }.onFailure {
-            Log.w(TAG, "Unable to register persistent component preference listener", it)
+        host.registerPreferenceListener { key ->
+            if (key == null || key == PersistentComponentState.REMOTE_KEY) {
+                refreshProtectedComponents("preference changed")
+            }
         }
         refreshProtectedComponents("init")
     }
@@ -78,10 +75,17 @@ class ComponentStateGuardModule : XposedModule() {
     @Synchronized
     private fun refreshProtectedComponents(reason: String) {
         runCatching {
-            protectedComponents = PersistentComponentState.sanitize(
-                preferences.getStringSet(PersistentComponentState.REMOTE_KEY, emptySet()).orEmpty()
-            )
-            record("POLICY_READ reason=$reason count=${protectedComponents.size}")
+            val runtime = RuntimeComponentPolicy.snapshot()
+            protectedComponents = if (reason == "preference changed" && runtime.authoritative) {
+                runtime.protectedComponents
+            } else {
+                PersistentComponentState.sanitize(
+                    preferences.getStringSet(PersistentComponentState.REMOTE_KEY, emptySet()).orEmpty()
+                )
+            }
+            if (reason != "preference changed" || RuntimeDiagnosticState.enabled) {
+                record("POLICY_READ reason=$reason count=${protectedComponents.size}")
+            }
         }.onFailure {
             Log.e(TAG, "Unable to read persistent component policy; keeping previous snapshot", it)
         }

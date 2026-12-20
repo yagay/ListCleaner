@@ -24,8 +24,6 @@ import com.yagay.ListCleaner.domain.prioritizeApps
 import com.yagay.ListCleaner.domain.systemServiceEntryKind
 import com.yagay.ListCleaner.domain.webTargetKind
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.io.File
@@ -33,7 +31,7 @@ import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
 
 /** Shared non-destructive PackageManager entry filter for role/activity/provider/service surfaces. */
-class PackageManagerEntryFilterModule : XposedModule() {
+internal class PackageManagerEntryFilterModule(host: XposedHandlerHost) : XposedHandler(host) {
     private data class QuerySpec(
         val kind: IntentKind,
         val component: (ResolveInfo) -> ComponentInfo?,
@@ -56,24 +54,37 @@ class PackageManagerEntryFilterModule : XposedModule() {
             kinds = PM_ENTRY_KINDS,
             includePriorities = true,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        if (!param.isSystemServer) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
-
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
         processName = "system"
         policyProvider.start()
         installHooks(param.classLoader)
+    }
+
+    override fun onHotReloading() {
+        policyProvider.stop()
+        runtimeCapture.shutdown()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        if (handle.id != HOOK_ID) return false
+        handle.replaceHook(entryHooker(method))
+        installedMethods.add(method.toGenericString())
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = "system"
+        policyProvider.start()
+        classLoaders.forEach(::installHooks)
     }
 
     private fun installHooks(classLoader: ClassLoader) {

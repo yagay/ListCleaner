@@ -166,6 +166,10 @@ internal class RuntimeInterfaceCaptureWriter(
         if (failureLimiter.allow(message)) record(message)
     }
 
+    fun shutdown() {
+        executor.shutdownNow()
+    }
+
     /** Works in both the system_server hook and the standalone IntentResolver process. */
     private fun findFrameworkContext(): Context? = runCatching {
         val threadClass = Class.forName("android.app.ActivityThread")

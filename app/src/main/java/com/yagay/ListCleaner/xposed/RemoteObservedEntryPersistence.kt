@@ -207,6 +207,10 @@ internal class RemoteObservedEntryPersistence(
         if (failureLimiter.allow(message)) record(message)
     }
 
+    fun shutdown() {
+        executor.shutdownNow()
+    }
+
     private companion object {
         fun defaultAppContext(): Context? = runCatching {
             val threadClass = Class.forName("android.app.ActivityThread")

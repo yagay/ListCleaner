@@ -17,8 +17,6 @@ import com.yagay.ListCleaner.domain.PickerRuntimeSnapshot
 import com.yagay.ListCleaner.domain.PickerRuntimeSnapshotCodec
 import com.yagay.ListCleaner.domain.SyntheticEntryKeys
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.lang.reflect.Method
@@ -30,7 +28,7 @@ import java.util.concurrent.Executors
 /** Filters and orders recognized third-party Document Roots in DocumentsUI without changing providers,
  * system rows, separators, cross-profile slots, or the underlying files. The final sidebar
  * and cache/loader hooks are version-dependent; absent OEM signatures fail open. */
-class DocumentsUiRootsModule : XposedModule() {
+internal class DocumentsUiRootsModule(host: XposedHandlerHost) : XposedHandler(host) {
     private data class RootEntry(val rule: ComponentRule, val title: String)
     @Volatile private var processName = ""
     private val installed = ConcurrentHashMap.newKeySet<String>()
@@ -45,8 +43,16 @@ class DocumentsUiRootsModule : XposedModule() {
         getRemotePreferences(RuleRepository.REMOTE_PREFS)
     }
     private val policy by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        EntryPolicyProvider(preferences, setOf(IntentKind.DOCUMENT_ROOT, IntentKind.DOCUMENT_PROVIDER,
-            IntentKind.GET_CONTENT, IntentKind.OPEN_DOCUMENT, IntentKind.CREATE_DOCUMENT), true, ::record)
+        EntryPolicyProvider(
+            preferences,
+            setOf(
+                IntentKind.DOCUMENT_ROOT, IntentKind.DOCUMENT_PROVIDER,
+                IntentKind.GET_CONTENT, IntentKind.OPEN_DOCUMENT, IntentKind.CREATE_DOCUMENT,
+            ),
+            true,
+            ::record,
+            registerListener = host::registerPreferenceListener,
+        )
     }
     private val persistence by lazy(LazyThreadSafetyMode.PUBLICATION) {
         RemoteObservedEntryPersistence(preferences, ::record)
@@ -54,21 +60,54 @@ class DocumentsUiRootsModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        if (param.isSystemServer || processName.substringBefore(':') !in UI_PACKAGES) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
+
+    override fun onHotReloading() {
+        policy.stop()
+        worker.shutdownNow()
+        persistence.shutdown()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        return when (handle.id) {
+            "lc-documentsui-sidebar" -> {
+                handle.replaceHook(finalSidebarHooker())
+                installed.add(method.toGenericString())
+                finalSidebarInstalled = true
+                true
+            }
+            HOOK_ID -> {
+                val fromSidebar = method.name == "loadInBackground"
+                handle.replaceHook(rootHooker(method.name, fromSidebar = fromSidebar))
+                installed.add(method.toGenericString())
+                if (fromSidebar) sidebarLoaderInstalled = true
+                true
+            }
+            else -> false
+        }
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = host.processName
+        val pkg = processName.substringBefore(':')
+        if (pkg !in UI_PACKAGES) return
+        classLoaders.forEach { installHooks(it, pkg) }
+        if (installed.isNotEmpty()) policy.start()
+    }
+
     override fun onPackageReady(param: PackageReadyParam) {
         if (param.packageName !in UI_PACKAGES) return
-        var count = installFinalSidebar(param.classLoader)
+        installHooks(param.classLoader, param.packageName)
+    }
+
+    private fun installHooks(classLoader: ClassLoader, packageName: String) {
+        var count = installFinalSidebar(classLoader)
         // RootsLoader is the AOSP navigation drawer's loader, rather than a
         // cache query that can also run on behalf of Recents or other callers.
         // When available it is the preferred source for a picker snapshot.
         LOADER_CLASSES.forEach { className ->
-            val klass = runCatching { Class.forName(className, false, param.classLoader) }
+            val klass = runCatching { Class.forName(className, false, classLoader) }
                 .getOrNull() ?: return@forEach
             ReflectionAccess.hierarchyMethods(klass)
                 .filter { it.name == "loadInBackground" && !Modifier.isStatic(it.modifiers) &&
@@ -93,7 +132,7 @@ class DocumentsUiRootsModule : XposedModule() {
         var resolvedCacheClasses = 0
         val missingCacheClasses = mutableListOf<String>()
         CACHE_CLASSES.forEach { className ->
-            val klass = runCatching { Class.forName(className, false, param.classLoader) }.getOrNull()
+            val klass = runCatching { Class.forName(className, false, classLoader) }.getOrNull()
             if (klass == null) {
                 missingCacheClasses += className
                 return@forEach
@@ -126,14 +165,14 @@ class DocumentsUiRootsModule : XposedModule() {
         }
         if (count > 0) {
             policy.start()
-            record("HOOKS_READY package=" + param.packageName + " total=" + installed.size)
+            record("HOOKS_READY package=" + packageName + " total=" + installed.size)
         } else {
-            record("HOOK_FAILED reason=roots_cache_methods_unavailable package=" + param.packageName)
+            record("HOOK_FAILED reason=roots_cache_methods_unavailable package=" + packageName)
             // The Google/OEM fork may rename or change the signature of its cache.
             // Enumerate method names and parameter/return types without touching its data.
             CACHE_CLASSES.forEach { className ->
                 val klass = runCatching {
-                    Class.forName(className, false, param.classLoader)
+                    Class.forName(className, false, classLoader)
                 }.getOrNull() ?: return@forEach
                 ReflectionAccess.hierarchyMethods(klass)
                     .asSequence()
@@ -160,66 +199,7 @@ class DocumentsUiRootsModule : XposedModule() {
             val key = method.toGenericString()
             if (!installed.add(key)) return@forEach
             runCatching {
-                hook(method).setId("lc-documentsui-sidebar").intercept(XposedInterface.Hooker { chain ->
-                    val original = chain.proceed()
-                    val items = original as? List<*> ?: return@Hooker original
-                    val context = chain.args.filterIsInstance<Context>().firstOrNull()
-                        ?: appContext() ?: return@Hooker original
-                    val request = detectRequestAction(chain.args)
-                    val kind = runCatching { IntentKind.valueOf(request.kind) }.getOrNull()
-                    val kept = items.filter { item ->
-                        val pkg = sidebarPackage(item, context) ?: return@filter true
-                        val user = sidebarUser(item) ?: return@filter true
-                        val settings = policy.snapshot(user)
-                        val selectedPackages = settings.selectedPackages(IntentKind.DOCUMENT_PROVIDER)
-                        selectedPackages.isEmpty() || settings.modeFor(IntentKind.DOCUMENT_PROVIDER).includes(
-                            pkg in selectedPackages, true,
-                        )
-                    }.toMutableList()
-                    // Preserve system rows, separators and profile slots. Promote only recognized rows.
-                    kept.indices.filter { sidebarPackage(kept[it], context) != null }
-                        .groupBy { sidebarUser(kept[it]) }.forEach { (user, positions) ->
-                            if (user == null) return@forEach
-                            val settings = policy.snapshot(user)
-                            val ranks = settings.priorities(IntentKind.DOCUMENT_PROVIDER).withIndex()
-                                .associate { it.value to it.index }
-                            val ordered = positions.map { kept[it] }.sortedBy {
-                                ranks[sidebarPackage(it, context)] ?: Int.MAX_VALUE
-                            }
-                            positions.forEachIndexed { index, position -> kept[position] = ordered[index] }
-                        }
-                    // AOSP also exposes the application rows separately on some layouts.
-                    val applicationRows = ReflectionAccess.readField(chain.thisObject, "mApplicationItemList")
-                    if (applicationRows is MutableList<*>) {
-                        @Suppress("UNCHECKED_CAST")
-                        runCatching {
-                            val removed = items.toSet() - kept.toSet()
-                            (applicationRows as MutableList<Any?>).removeAll(removed)
-                        }
-                    }
-                    // RootItems and AppItems are distinct types in AOSP. A RootAndAppItem
-                    // represents one visible row and must not be counted twice.
-                    val sidebarApps = kept.mapIndexedNotNull { index, item ->
-                        if (sidebarRoot(item) != null) return@mapIndexedNotNull null
-                        val activity = sidebarApp(item) ?: return@mapIndexedNotNull null
-                        val label = runCatching {
-                            activity.loadLabel(context.packageManager).toString()
-                        }.getOrDefault(activity.name.substringAfterLast('.'))
-                        PickerRuntimeApp(
-                            packageName = activity.packageName,
-                            className = activity.name,
-                            label = label,
-                            userId = sidebarUser(item),
-                            position = index,
-                        )
-                    }
-                    val visibleCount = kept.count { sidebarRoot(it) != null || sidebarApp(it) != null }
-                    snapshotMatchingRoots(
-                        kept.mapNotNull(::sidebarRoot), context, request, "SIDEBAR_ROOTS",
-                        sidebarApps = sidebarApps, totalVisibleItems = visibleCount,
-                    )
-                    if (kept == items) original else ArrayList(kept)
-                })
+                hook(method).setId("lc-documentsui-sidebar").intercept(finalSidebarHooker())
                 finalSidebarInstalled = true
                 count++
                 record("FINAL_SIDEBAR_HOOK_INSTALLED method=$key")
@@ -229,6 +209,67 @@ class DocumentsUiRootsModule : XposedModule() {
             }
         }
         return count
+    }
+
+    private fun finalSidebarHooker() = XposedInterface.Hooker { chain ->
+        val original = chain.proceed()
+        val items = original as? List<*> ?: return@Hooker original
+        val context = chain.args.filterIsInstance<Context>().firstOrNull()
+            ?: appContext() ?: return@Hooker original
+        val request = detectRequestAction(chain.args)
+        val kind = runCatching { IntentKind.valueOf(request.kind) }.getOrNull()
+        val kept = items.filter { item ->
+            val pkg = sidebarPackage(item, context) ?: return@filter true
+            val user = sidebarUser(item) ?: return@filter true
+            val settings = policy.snapshot(user)
+            val selectedPackages = settings.selectedPackages(IntentKind.DOCUMENT_PROVIDER)
+            selectedPackages.isEmpty() || settings.modeFor(IntentKind.DOCUMENT_PROVIDER).includes(
+                pkg in selectedPackages, true,
+            )
+        }.toMutableList()
+        // Preserve system rows, separators and profile slots. Promote only recognized rows.
+        kept.indices.filter { sidebarPackage(kept[it], context) != null }
+            .groupBy { sidebarUser(kept[it]) }.forEach { (user, positions) ->
+                if (user == null) return@forEach
+                val settings = policy.snapshot(user)
+                val ranks = settings.priorities(IntentKind.DOCUMENT_PROVIDER).withIndex()
+                    .associate { it.value to it.index }
+                val ordered = positions.map { kept[it] }.sortedBy {
+                    ranks[sidebarPackage(it, context)] ?: Int.MAX_VALUE
+                }
+                positions.forEachIndexed { index, position -> kept[position] = ordered[index] }
+            }
+        // AOSP also exposes the application rows separately on some layouts.
+        val applicationRows = ReflectionAccess.readField(chain.thisObject, "mApplicationItemList")
+        if (applicationRows is MutableList<*>) {
+            @Suppress("UNCHECKED_CAST")
+            runCatching {
+                val removed = items.toSet() - kept.toSet()
+                (applicationRows as MutableList<Any?>).removeAll(removed)
+            }
+        }
+        // RootItems and AppItems are distinct types in AOSP. A RootAndAppItem
+        // represents one visible row and must not be counted twice.
+        val sidebarApps = kept.mapIndexedNotNull { index, item ->
+            if (sidebarRoot(item) != null) return@mapIndexedNotNull null
+            val activity = sidebarApp(item) ?: return@mapIndexedNotNull null
+            val label = runCatching {
+                activity.loadLabel(context.packageManager).toString()
+            }.getOrDefault(activity.name.substringAfterLast('.'))
+            PickerRuntimeApp(
+                packageName = activity.packageName,
+                className = activity.name,
+                label = label,
+                userId = sidebarUser(item),
+                position = index,
+            )
+        }
+        val visibleCount = kept.count { sidebarRoot(it) != null || sidebarApp(it) != null }
+        snapshotMatchingRoots(
+            kept.mapNotNull(::sidebarRoot), context, request, "SIDEBAR_ROOTS",
+            sidebarApps = sidebarApps, totalVisibleItems = visibleCount,
+        )
+        if (kept == items) original else ArrayList(kept)
     }
 
     private fun sidebarRoot(item: Any?): Any? =

@@ -12,8 +12,6 @@ import com.yagay.ListCleaner.domain.intentKind
 import com.yagay.ListCleaner.domain.isPackageScopedEntry
 import com.yagay.ListCleaner.domain.webTargetKind
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.lang.reflect.Method
@@ -21,7 +19,7 @@ import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 
 /** Package-scoped role compatibility layer for Android's resolver client process. */
-class PackageScopedResolverFilterModule : XposedModule() {
+internal class PackageScopedResolverFilterModule(host: XposedHandlerHost) : XposedHandler(host) {
     @Volatile private var processName = ""
     private val installedMethods = ConcurrentHashMap.newKeySet<String>()
     private val listResults = SafeListResultExtractor(::record)
@@ -35,29 +33,43 @@ class PackageScopedResolverFilterModule : XposedModule() {
             kinds = RESOLVER_PACKAGE_KINDS,
             includePriorities = false,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        val base = processName.substringBefore(':')
-        if (param.isSystemServer ||
-            (processName != "system:ui" && processName != "com.android.systemui" && base !in RESOLVER_PACKAGES)
-        ) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
+    override fun onHotReloading() {
+        policyProvider.stop()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        if (handle.id != HOOK_ID) return false
+        handle.replaceHook(queryHooker())
+        installedMethods.add(method.toGenericString())
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = host.processName
+        val pkg = processName.substringBefore(':')
+        classLoaders.forEach { installHooks(it, pkg) }
+        if (installedMethods.isNotEmpty()) policyProvider.start()
+    }
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (param.packageName !in RESOLVER_PACKAGES) return
+        installHooks(param.classLoader, param.packageName)
+    }
+
+    private fun installHooks(classLoader: ClassLoader, packageName: String) {
         val clazz = runCatching {
-            Class.forName(APPLICATION_PM_CLASS, false, param.classLoader)
+            Class.forName(APPLICATION_PM_CLASS, false, classLoader)
         }.getOrElse {
-            record("CLASS_UNAVAILABLE package=${param.packageName} error=${it.javaClass.name}")
+            record("CLASS_UNAVAILABLE package=$packageName error=${it.javaClass.name}")
             return
         }
         var installed = 0
@@ -71,7 +83,7 @@ class PackageScopedResolverFilterModule : XposedModule() {
                     method.isAccessible = true
                     hook(method).setId(HOOK_ID).intercept(queryHooker())
                     installed++
-                    record("HOOK_INSTALLED package=${param.packageName} method=$key")
+                    record("HOOK_INSTALLED package=$packageName method=$key")
                 }.onFailure {
                     installedMethods.remove(key)
                     record("HOOK_FAILED method=$key error=${it.javaClass.name}")
@@ -79,7 +91,7 @@ class PackageScopedResolverFilterModule : XposedModule() {
             }
         if (installed > 0) {
             policyProvider.start()
-            record("HOOKS_READY package=${param.packageName} new=$installed total=${installedMethods.size}")
+            record("HOOKS_READY package=$packageName new=$installed total=${installedMethods.size}")
         }
     }
 

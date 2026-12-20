@@ -13,8 +13,6 @@ import com.yagay.ListCleaner.domain.SurfaceFilterConfig
 import com.yagay.ListCleaner.domain.SurfaceKind
 import com.yagay.ListCleaner.domain.supportsSurfaceOrdering
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import kotlinx.serialization.json.Json
@@ -27,34 +25,47 @@ import java.util.concurrent.ConcurrentHashMap
  * service's canonical registry, stop tasks, cancel notifications, revoke URI access or disable apps.
  * Every path is gated on the actual AOSP owner class/method and fails open on unexpected shapes.
  */
-class AospSurfaceFilterModule : XposedModule() {
+internal class AospSurfaceFilterModule(host: XposedHandlerHost) : XposedHandler(host) {
     private val installed = ConcurrentHashMap.newKeySet<String>()
+    private val pendingReplacements = ConcurrentHashMap<String, XposedInterface.HookHandle>()
     private val preferences by lazy { getRemotePreferences(RuleRepository.REMOTE_PREFS) }
     private val json = Json { ignoreUnknownKeys = true }
-    private val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == null || key == RuleRepository.KEY_CONFIG) refreshConfig()
-    }
+    @Volatile private var listenerRegistered = false
     @Volatile private var profiles: Map<Int, SurfaceFilterConfig> = emptyMap()
     @Volatile private var process = ""
+
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         process = param.processName
-        if (param.isSystemServer ||
-            (process != "com.android.systemui" && process != "com.android.settings")
-        ) {
-            detach()
-            return
-        }
     }
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        val id = handle.id ?: return false
+        if (!id.startsWith("lc-aosp-")) return false
+        pendingReplacements["$id#${method.toGenericString()}"] = handle
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        process = host.processName
+        classLoaders.forEach { loader -> installForPackage(process, loader) }
+        // Clean up any obsolete handles that are no longer installed by this generation.
+        pendingReplacements.values.forEach { runCatching { it.unhook() } }
+        pendingReplacements.clear()
+    }
 
     override fun onPackageReady(param: PackageReadyParam) {
-        when (param.packageName) {
+        installForPackage(param.packageName, param.classLoader)
+    }
+
+    private fun installForPackage(packageName: String, classLoader: ClassLoader) {
+        when (packageName) {
             "com.android.systemui" -> {
                 initRules()
                 // The Root Tiles editor writes the actual per-component SystemUI
                 // label override. Intercept the presented CustomTile state, not
                 // the TileService's APK resources or stored Tile registry.
-                install(param.classLoader,
+                install(classLoader,
                     "com.android.systemui.qs.external.CustomTile",
                     "handleUpdateState", 2, "qs-system-label-state") { chain ->
                     val result = proceedOriginal(chain)
@@ -69,7 +80,7 @@ class AospSurfaceFilterModule : XposedModule() {
                     }
                     result
                 }
-                install(param.classLoader,
+                install(classLoader,
                     "com.android.systemui.qs.external.CustomTile",
                     "getTileLabel", 0, "qs-system-label-editor") { chain ->
                     val original = proceedOriginal(chain)
@@ -77,7 +88,7 @@ class AospSurfaceFilterModule : XposedModule() {
                 }
                 // RenderStageManager is the AOSP hand-off to the view renderer:
                 // filter its presentation argument, not the notification collection.
-                install(param.classLoader,
+                install(classLoader,
                     "com.android.systemui.statusbar.notification.collection.render.RenderStageManager",
                     "onRenderList", 1, "shade") { chain ->
                     val args = chain.args.toTypedArray()
@@ -97,7 +108,7 @@ class AospSurfaceFilterModule : XposedModule() {
                         proceedOriginal(chain, args)
                     }
                 }
-                install(param.classLoader, "com.android.systemui.qs.customize.TileAdapter",
+                install(classLoader, "com.android.systemui.qs.customize.TileAdapter",
                     "onTilesChanged", 1, "qs") { chain ->
                     val args = chain.args.toTypedArray()
                     val items = args[0] as? List<*> ?: return@install proceedOriginal(chain)
@@ -144,7 +155,7 @@ class AospSurfaceFilterModule : XposedModule() {
                 // synchronous rebuild results and async onRebuildComplete callbacks.
                 // Restrict the filtering to this presentation adapter, never the
                 // SettingsLib app inventory or other permission/role pages.
-                install(param.classLoader,
+                install(classLoader,
                     "com.android.settings.applications.manageapplications.ManageApplications" +
                         '$' + "ApplicationsAdapter",
                     "onRebuildComplete", 1, "settings-apps") { chain ->
@@ -180,7 +191,12 @@ class AospSurfaceFilterModule : XposedModule() {
     }
 
     private fun initRules() {
-        runCatching { preferences.registerOnSharedPreferenceChangeListener(listener) }
+        if (!listenerRegistered) {
+            listenerRegistered = true
+            host.registerPreferenceListener { key ->
+                if (key == null || key == RuleRepository.KEY_CONFIG) refreshConfig()
+            }
+        }
         refreshConfig()
     }
 
@@ -335,29 +351,33 @@ class AospSurfaceFilterModule : XposedModule() {
             runCatching {
                 method.isAccessible = true
                 val circuit = HookFailureCircuit()
-                hook(method).setId("lc-aosp-$id").intercept(
-                    XposedInterface.Hooker { chain ->
-                        if (circuit.isDisabled()) return@Hooker chain.proceed()
+                val hooker = XposedInterface.Hooker { chain ->
+                    if (circuit.isDisabled()) return@Hooker chain.proceed()
+                    lastOriginal.remove()
+                    originalAttempted.remove()
+                    try {
+                        callback(chain).also { circuit.recordSuccess() }
+                    } catch (t: Throwable) {
+                        // Never re-invoke a framework method that already threw:
+                        // callbacks usually call proceedOriginal() before filtering.
+                        if (originalAttempted.get() == true && lastOriginal.get() == null) throw t
+                        if (circuit.recordFailure()) {
+                            diagnostic("HOOK_DISABLED id=$id method=$key reason=adapter_failures")
+                        }
+                        Log.w("ListCleaner.AospSurface", "Fail-open surface $id", t)
+                        val completed = lastOriginal.get()
+                        if (completed != null) completed.value else chain.proceed()
+                    } finally {
                         lastOriginal.remove()
                         originalAttempted.remove()
-                        try {
-                            callback(chain).also { circuit.recordSuccess() }
-                        } catch (t: Throwable) {
-                            // Never re-invoke a framework method that already threw:
-                            // callbacks usually call proceedOriginal() before filtering.
-                            if (originalAttempted.get() == true && lastOriginal.get() == null) throw t
-                            if (circuit.recordFailure()) {
-                                diagnostic("HOOK_DISABLED id=$id method=$key reason=adapter_failures")
-                            }
-                            Log.w("ListCleaner.AospSurface", "Fail-open surface $id", t)
-                            val completed = lastOriginal.get()
-                            if (completed != null) completed.value else chain.proceed()
-                        } finally {
-                            lastOriginal.remove()
-                            originalAttempted.remove()
-                        }
                     }
-                )
+                }
+                val existing = pendingReplacements.remove("lc-aosp-$id#$key")
+                if (existing != null) {
+                    existing.replaceHook(hooker)
+                } else {
+                    hook(method).setId("lc-aosp-$id").intercept(hooker)
+                }
                 count++
                 diagnostic("HOOK_INSTALLED id=$id method=$key")
             }.onFailure {

@@ -8,15 +8,14 @@ import com.yagay.ListCleaner.domain.ENTRY_RUNTIME_DEFINITIONS
 import com.yagay.ListCleaner.domain.EntryRuntimePath
 import com.yagay.ListCleaner.domain.IntentKind
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 
 /** Android 16 Settings groups Autofill and Credential providers into one package-level row. */
-class CombinedProviderSettingsModule : XposedModule() {
+internal class CombinedProviderSettingsModule(host: XposedHandlerHost) : XposedHandler(host) {
     @Volatile private var processName = ""
     private val installedMethods = ConcurrentHashMap.newKeySet<String>()
 
@@ -29,6 +28,7 @@ class CombinedProviderSettingsModule : XposedModule() {
             kinds = PROVIDER_KINDS,
             includePriorities = true,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
     private val authorityWriter by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -37,20 +37,36 @@ class CombinedProviderSettingsModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        if (param.isSystemServer || processName != SETTINGS_PACKAGE) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
+    override fun onHotReloading() {
+        policyProvider.stop()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        if (handle.id != HOOK_ID) return false
+        handle.replaceHook(mergedListHooker())
+        installedMethods.add(method.toGenericString())
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = host.processName
+        if (processName != SETTINGS_PACKAGE) return
+        classLoaders.forEach { installHooks(it, SETTINGS_PACKAGE) }
+        if (installedMethods.isNotEmpty()) policyProvider.start()
+    }
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (param.packageName != SETTINGS_PACKAGE || processName != SETTINGS_PACKAGE) return
+        installHooks(param.classLoader, param.packageName)
+    }
+
+    private fun installHooks(classLoader: ClassLoader, packageName: String) {
         var installed = 0
         COMBINED_INFO_CLASSES.forEach { className ->
-            val clazz = runCatching { Class.forName(className, false, param.classLoader) }.getOrNull()
+            val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrNull()
                 ?: return@forEach
             clazz.declaredMethods.asSequence()
                 .filter { method ->
@@ -73,7 +89,7 @@ class CombinedProviderSettingsModule : XposedModule() {
         }
         if (installed > 0) {
             policyProvider.start()
-            record("HOOKS_READY package=${param.packageName} new=$installed total=${installedMethods.size}")
+            record("HOOKS_READY package=$packageName new=$installed total=${installedMethods.size}")
         }
     }
 

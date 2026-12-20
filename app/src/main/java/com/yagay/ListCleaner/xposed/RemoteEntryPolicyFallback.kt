@@ -14,6 +14,7 @@ internal class RemoteEntryPolicyFallback(
     private val selectRules: (ModuleConfig) -> Set<String>,
     private val selectPriorities: (ModuleConfig) -> Map<IntentKind, List<String>>,
     private val record: (String) -> Unit,
+    private val registerListener: (((String?) -> Unit) -> Unit)? = null,
 ) {
     data class Snapshot(
         val managerAppId: Int = -1,
@@ -27,15 +28,33 @@ internal class RemoteEntryPolicyFallback(
     // One immutable generation prevents adapters from reading one user's rules from a
     // different configuration generation.
     @Volatile private var values: Map<Int, Snapshot> = mapOf(0 to Snapshot())
+    @Volatile private var listenerRegistered = false
     private val json = Json { ignoreUnknownKeys = true }
-    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+    private val keyHandler: (String?) -> Unit = { key ->
         if (key == null || key == RuleRepository.KEY_CONFIG) refresh("preference changed")
+    }
+    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        keyHandler(key)
     }
 
     fun start() {
-        runCatching { preferences.registerOnSharedPreferenceChangeListener(listener) }
-            .onFailure { record("POLICY_LISTENER_FAILED error=${it.javaClass.name}") }
+        val registrar = registerListener
+        if (registrar != null) {
+            registrar(keyHandler)
+        } else if (!listenerRegistered) {
+            runCatching {
+                preferences.registerOnSharedPreferenceChangeListener(listener)
+                listenerRegistered = true
+            }.onFailure { record("POLICY_LISTENER_FAILED error=${it.javaClass.name}") }
+        }
         refresh("init")
+    }
+
+    fun stop() {
+        if (listenerRegistered) {
+            runCatching { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
+            listenerRegistered = false
+        }
     }
 
     fun snapshot(userId: Int = 0): Snapshot {

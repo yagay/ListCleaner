@@ -28,8 +28,6 @@ import com.yagay.ListCleaner.domain.SyntheticEntryKeys
 import com.yagay.ListCleaner.domain.directShareFilteredIndices
 import com.yagay.ListCleaner.domain.prioritizeApps
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.lang.reflect.Method
@@ -38,7 +36,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /** Observes launcher ShortcutInfo/Direct Share in system_server and filters only launcher-facing queries. */
-class ShortcutSurfaceModule : XposedModule() {
+internal class ShortcutSurfaceModule(host: XposedHandlerHost) : XposedHandler(host) {
     @Volatile private var processName = ""
     private val installedMethods = ConcurrentHashMap.newKeySet<String>()
     private val listResults = SafeListResultExtractor(::record)
@@ -60,19 +58,13 @@ class ShortcutSurfaceModule : XposedModule() {
             kinds = SHORTCUT_KINDS,
             includePriorities = true,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        if (!param.isSystemServer) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
-
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
         processName = "system"
@@ -80,6 +72,36 @@ class ShortcutSurfaceModule : XposedModule() {
         installShortcutHooks(param.classLoader)
         installShareTargetHooks(param.classLoader)
         installObservedDiscoveryHooks(param.classLoader)
+    }
+
+    override fun onHotReloading() {
+        policyProvider.stop()
+        observationWorker.shutdownNow()
+        observationWriter.shutdown()
+        runtimeCapture.shutdown()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        val hooker = when (handle.id) {
+            SHORTCUT_HOOK_ID -> shortcutHooker(method)
+            DIRECT_HOOK_ID -> directShareHooker()
+            DISCOVERY_HOOK_ID -> observedDiscoveryHooker(method)
+            else -> return false
+        }
+        handle.replaceHook(hooker)
+        installedMethods.add("${handle.id}#${method.toGenericString()}")
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = "system"
+        policyProvider.start()
+        classLoaders.forEach { loader ->
+            installShortcutHooks(loader)
+            installShareTargetHooks(loader)
+            installObservedDiscoveryHooks(loader)
+        }
     }
 
     private fun installShortcutHooks(classLoader: ClassLoader) {

@@ -20,8 +20,6 @@ import com.yagay.ListCleaner.domain.ObservedEntryRecord
 import com.yagay.ListCleaner.domain.SyntheticEntryKeys
 import com.yagay.ListCleaner.domain.directShareFilteredIndices
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.lang.reflect.Field
@@ -31,7 +29,7 @@ import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /** Vendor-neutral compatibility layer for apps that embed their own Direct Share row. */
-class EmbeddedDirectShareModule : XposedModule() {
+internal class EmbeddedDirectShareModule(host: XposedHandlerHost) : XposedHandler(host) {
     private data class ParsedTarget(
         val packageName: String?,
         val rule: ComponentRule?,
@@ -59,21 +57,38 @@ class EmbeddedDirectShareModule : XposedModule() {
             kinds = setOf(IntentKind.DIRECT_SHARE),
             includePriorities = true,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        if (param.isSystemServer ||
-            EmbeddedDirectShareProfiles.matching(processName.substringBefore(':')).isEmpty()
-        ) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
+    override fun onHotReloading() {
+        policyProvider.stop()
+        observedPersistence.shutdown()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        if (handle.id != HOOK_ID) return false
+        val profile = EmbeddedDirectShareProfiles.matching(processName.substringBefore(':')).firstOrNull()
+            ?: return false
+        handle.replaceHook(adapterRefreshHooker(profile))
+        installedMethods.add("${profile.id}#${method.toGenericString()}")
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = host.processName
+        val profiles = EmbeddedDirectShareProfiles.matching(processName.substringBefore(':'))
+        if (profiles.isEmpty()) return
+        classLoaders.forEach { loader ->
+            profiles.forEach { profile -> installProfileHooks(profile, loader) }
+        }
+        if (installedMethods.isNotEmpty()) policyProvider.start()
+    }
 
     override fun onPackageReady(param: PackageReadyParam) {
         val profiles = EmbeddedDirectShareProfiles.matching(param.packageName)

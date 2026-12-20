@@ -18,8 +18,6 @@ import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.ManagerIdentity
 import com.yagay.ListCleaner.domain.prioritizeApps
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.io.File
@@ -28,7 +26,7 @@ import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 
 /** Filters Android's final manager lists while always observing the unmodified authority result first. */
-class SystemManagerEntryFilterModule : XposedModule() {
+internal class SystemManagerEntryFilterModule(host: XposedHandlerHost) : XposedHandler(host) {
     private data class CallerContext(val uid: Int, val pid: Int, val process: String?, val targetUserId: Int? = null)
 
     @Volatile private var processName = ""
@@ -48,19 +46,13 @@ class SystemManagerEntryFilterModule : XposedModule() {
             kinds = MANAGER_KINDS,
             includePriorities = true,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        if (!param.isSystemServer) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
-
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
         processName = "system"
@@ -71,7 +63,69 @@ class SystemManagerEntryFilterModule : XposedModule() {
         installPrintHooks(param.classLoader)
     }
 
+    override fun onHotReloading() {
+        policyProvider.stop()
+        runtimeCapture.shutdown()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        val hooker = when (handle.id) {
+            ACCESSIBILITY_HOOK_ID -> managerListHooker(
+                kind = IntentKind.ACCESSIBILITY,
+                componentOf = ::accessibilityComponent,
+            )
+            PRINT_HOOK_ID -> managerListHooker(
+                kind = IntentKind.PRINT,
+                componentOf = ::printComponent,
+            )
+            IME_OUTER_HOOK_ID -> imeOuterHooker()
+            IME_INTERNAL_HOOK_ID -> imeInternalHooker()
+            "lc-ime-switcher-menu" -> imeSwitcherMenuHooker()
+            else -> return false
+        }
+        handle.replaceHook(hooker)
+        installedMethods.add("${handle.id}#${method.toGenericString()}")
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = "system"
+        policyProvider.start()
+        classLoaders.forEach { loader ->
+            installAccessibilityHooks(loader)
+            installInputMethodHooks(loader)
+            installInputMethodMenuHooks(loader)
+            installPrintHooks(loader)
+        }
+    }
+
     /** Android 16 switcher receives the final IME/subtype list, not the installed catalog. */
+    private fun imeSwitcherMenuHooker() = XposedInterface.Hooker { chain ->
+        val userId = (chain.args[5] as? Int)?.takeIf { it in 0..21474 }
+            ?: return@Hooker chain.proceed()
+        val values = chain.args[0] as? List<*> ?: return@Hooker chain.proceed()
+        fun info(value: Any?): ServiceInfo? =
+            (ReflectionAccess.readField(value, "mImi") as? InputMethodInfo)?.serviceInfo
+        val policy = policyProvider.snapshot(userId)
+        val selected = policy.selected(IntentKind.INPUT_METHOD)
+        val filtered = values.filter { value ->
+            val service = info(value) ?: return@filter true
+            selected.isEmpty() || policy.modeFor(IntentKind.INPUT_METHOD).includes(
+                ComponentRule(IntentKind.INPUT_METHOD, service.packageName, service.name).id in selected, true,
+            )
+        }
+        val ordered = prioritizeApps(filtered, policy.priorities(IntentKind.INPUT_METHOD),
+            { info(it)?.packageName.orEmpty() }, { userId })
+        runtimeCapture.publish(IntentKind.INPUT_METHOD, "INPUT_METHOD_MENU", userId,
+            ordered.mapNotNull { info(it)?.packageName })
+        if (ordered == values) chain.proceed() else {
+            val replacement = chain.args.toTypedArray()
+            replacement[0] = ArrayList(ordered)
+            chain.proceed(replacement)
+        }
+    }
+
     private fun installInputMethodMenuHooks(classLoader: ClassLoader) {
         val clazz = runCatching {
             Class.forName("com.android.server.inputmethod.InputMethodMenuController", false, classLoader)
@@ -79,30 +133,7 @@ class SystemManagerEntryFilterModule : XposedModule() {
         methods(clazz).filter { it.name == "show" && it.parameterTypes.map { type -> type.name } ==
             listOf("java.util.List", "java.lang.String", "int", "boolean", "int", "int")
         }.forEach { method ->
-            install(method, "lc-ime-switcher-menu", XposedInterface.Hooker { chain ->
-                val userId = (chain.args[5] as? Int)?.takeIf { it in 0..21474 }
-                    ?: return@Hooker chain.proceed()
-                val values = chain.args[0] as? List<*> ?: return@Hooker chain.proceed()
-                fun info(value: Any?): ServiceInfo? =
-                    (ReflectionAccess.readField(value, "mImi") as? InputMethodInfo)?.serviceInfo
-                val policy = policyProvider.snapshot(userId)
-                val selected = policy.selected(IntentKind.INPUT_METHOD)
-                val filtered = values.filter { value ->
-                    val service = info(value) ?: return@filter true
-                    selected.isEmpty() || policy.modeFor(IntentKind.INPUT_METHOD).includes(
-                        ComponentRule(IntentKind.INPUT_METHOD, service.packageName, service.name).id in selected, true,
-                    )
-                }
-                val ordered = prioritizeApps(filtered, policy.priorities(IntentKind.INPUT_METHOD),
-                    { info(it)?.packageName.orEmpty() }, { userId })
-                runtimeCapture.publish(IntentKind.INPUT_METHOD, "INPUT_METHOD_MENU", userId,
-                    ordered.mapNotNull { info(it)?.packageName })
-                if (ordered == values) chain.proceed() else {
-                    val replacement = chain.args.toTypedArray()
-                    replacement[0] = ArrayList(ordered)
-                    chain.proceed(replacement)
-                }
-            })
+            install(method, "lc-ime-switcher-menu", imeSwitcherMenuHooker())
         }
     }
 

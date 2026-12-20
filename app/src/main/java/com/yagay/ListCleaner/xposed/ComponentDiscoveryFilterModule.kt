@@ -3,7 +3,6 @@ package com.yagay.ListCleaner.xposed
 import android.appwidget.AppWidgetProviderInfo
 import android.content.ComponentName
 import android.content.Intent
-import android.content.SharedPreferences
 import android.content.pm.ResolveInfo
 import android.os.Binder
 import android.os.Process
@@ -14,8 +13,6 @@ import com.yagay.ListCleaner.domain.AndroidUid
 import com.yagay.ListCleaner.domain.ManagerIdentity
 import com.yagay.ListCleaner.domain.ModuleConfig
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import kotlinx.serialization.json.Json
@@ -24,7 +21,7 @@ import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 
 /** Secondary discovery barrier for Root-managed components. */
-class ComponentDiscoveryFilterModule : XposedModule() {
+internal class ComponentDiscoveryFilterModule(host: XposedHandlerHost) : XposedHandler(host) {
     private enum class Surface(val action: String) {
         TILE("android.service.quicksettings.action.QS_TILE"),
         SHORTCUT("android.intent.action.CREATE_SHORTCUT"),
@@ -41,22 +38,10 @@ class ComponentDiscoveryFilterModule : XposedModule() {
     private val preferences by lazy(LazyThreadSafetyMode.PUBLICATION) {
         getRemotePreferences(RuleRepository.REMOTE_PREFS)
     }
-    private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == null || key == PersistentComponentState.REMOTE_KEY || key == RuleRepository.KEY_CONFIG) {
-            refreshPolicy("preference changed")
-        }
-    }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        if (!param.isSystemServer) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
-
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
         processName = "system"
@@ -65,9 +50,38 @@ class ComponentDiscoveryFilterModule : XposedModule() {
         installAppWidgetHooks(param.classLoader)
     }
 
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        return when (handle.id) {
+            PMS_HOOK_ID -> {
+                handle.replaceHook(discoveryQueryHooker(method))
+                installedMethods.add("PMS#${method.toGenericString()}")
+                true
+            }
+            WIDGET_HOOK_ID -> {
+                handle.replaceHook(widgetProviderHooker())
+                installedMethods.add("WIDGET#${method.toGenericString()}")
+                true
+            }
+            else -> false
+        }
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = "system"
+        initializePreferences()
+        classLoaders.forEach { loader ->
+            installPackageManagerDiscoveryHooks(loader)
+            installAppWidgetHooks(loader)
+        }
+    }
+
     private fun initializePreferences() {
-        runCatching { preferences.registerOnSharedPreferenceChangeListener(preferenceListener) }
-            .onFailure { Log.w(TAG, "Unable to register discovery preference listener", it) }
+        host.registerPreferenceListener { key ->
+            if (key == null || key == PersistentComponentState.REMOTE_KEY || key == RuleRepository.KEY_CONFIG) {
+                refreshPolicy("preference changed")
+            }
+        }
         refreshPolicy("init")
     }
 

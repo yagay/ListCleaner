@@ -14,8 +14,6 @@ import com.yagay.ListCleaner.domain.ENTRY_RUNTIME_DEFINITIONS
 import com.yagay.ListCleaner.domain.EntryRuntimePath
 import com.yagay.ListCleaner.domain.IntentKind
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.lang.reflect.Method
@@ -28,7 +26,7 @@ import java.util.concurrent.ConcurrentHashMap
  * Dream ordering is a separate best-effort presentation hook: it changes returned candidates
  * only, not the selected dream or enabled state. OEM Settings may ignore this list.
  */
-class SettingsEntryAuthorityModule : XposedModule() {
+internal class SettingsEntryAuthorityModule(host: XposedHandlerHost) : XposedHandler(host) {
     @Volatile private var processName = ""
     private val installedMethods = ConcurrentHashMap.newKeySet<String>()
 
@@ -41,6 +39,7 @@ class SettingsEntryAuthorityModule : XposedModule() {
             kinds = SETTINGS_KINDS,
             includePriorities = true,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
     private val authorityWriter by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -49,28 +48,87 @@ class SettingsEntryAuthorityModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        if (param.isSystemServer || processName != SETTINGS_PACKAGE) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
+    override fun onHotReloading() {
+        policyProvider.stop()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        val hooker = when (handle.id) {
+            VPN_HOOK_ID -> vpnHooker()
+            AUTOFILL_HOOK_ID -> legacyAutofillHooker()
+            DREAM_HOOK_ID -> dreamHooker()
+            A11Y_SUBPAGE_CAPTURE_ID -> subpageCaptureHooker(method.name)
+            A11Y_PREF_PANEL_CAPTURE_ID -> prefPanelCaptureHooker()
+            else -> return false
+        }
+        handle.replaceHook(hooker)
+        installedMethods.add("${handle.id}#${method.toGenericString()}")
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = host.processName
+        if (processName != SETTINGS_PACKAGE) return
+        classLoaders.forEach { installHooks(it, SETTINGS_PACKAGE) }
+        if (installedMethods.isNotEmpty()) policyProvider.start()
+    }
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (param.packageName != SETTINGS_PACKAGE || processName != SETTINGS_PACKAGE) return
+        installHooks(param.classLoader, param.packageName)
+    }
+
+    private fun installHooks(classLoader: ClassLoader, packageName: String) {
         var installed = 0
-        installed += installVpnHooks(param.classLoader)
-        installed += installLegacyAutofillHooks(param.classLoader)
-        installed += installDreamOrderingHooks(param.classLoader)
-        installed += installAccessibilityNavigationCapture(param.classLoader)
+        installed += installVpnHooks(classLoader)
+        installed += installLegacyAutofillHooks(classLoader)
+        installed += installDreamOrderingHooks(classLoader)
+        installed += installAccessibilityNavigationCapture(classLoader)
         if (installed > 0) {
             policyProvider.start()
-            record("HOOKS_READY package=${param.packageName} new=$installed total=${installedMethods.size}")
-        } else {
-            record("AUTHORITY_CLASSES_UNAVAILABLE package=${param.packageName}")
+            record("HOOKS_READY package=$packageName new=$installed total=${installedMethods.size}")
+        } else if (installedMethods.isEmpty()) {
+            record("AUTHORITY_CLASSES_UNAVAILABLE package=$packageName")
         }
+    }
+
+    private fun subpageCaptureHooker(methodName: String) = XposedInterface.Hooker { chain ->
+        val result = chain.proceed()
+        if (!RuntimeDiagnosticState.enabled) return@Hooker result
+        runCatching {
+            val activity = chain.thisObject as? Activity ?: return@runCatching
+            val name = activity.javaClass.name
+            if (!SettingsAccessibilityNavigationProbe.isSubSettings(name)) {
+                return@runCatching
+            }
+            val intent = if (methodName == "onNewIntent") {
+                chain.args.firstOrNull() as? Intent
+            } else activity.intent
+            recordSettingsSubpage(name, intent, methodName)
+        }.onFailure { record("A11Y_SUBPAGE_CAPTURE_ERROR=${it.javaClass.simpleName}") }
+        result
+    }
+
+    private fun prefPanelCaptureHooker() = XposedInterface.Hooker { chain ->
+        if (!RuntimeDiagnosticState.enabled) return@Hooker chain.proceed()
+        runCatching {
+            val activity = chain.thisObject as? Activity
+            val source = activity?.javaClass?.name.orEmpty()
+            val fragment = chain.args.firstOrNull() as? String
+            if (source.contains("Accessibility", ignoreCase = true) ||
+                fragment?.contains("Accessibility", ignoreCase = true) == true) {
+                val args = chain.args.getOrNull(1) as? Bundle
+                record("A11Y_PREF_PANEL_CAPTURE source=$source " +
+                    "fragment=${SettingsAccessibilityNavigationProbe.safeClassName(fragment) ?: "unknown"} " +
+                    "argKeys=${SettingsAccessibilityNavigationProbe.safeExtraKeys(
+                        runCatching { args?.keySet().orEmpty() }.getOrDefault(emptySet())
+                    )}")
+            }
+        }
+        chain.proceed()
     }
 
     /**
@@ -95,22 +153,7 @@ class SettingsEntryAuthorityModule : XposedModule() {
             },
         )
         targets.forEach { method ->
-            if (install(method, A11Y_SUBPAGE_CAPTURE_ID, XposedInterface.Hooker { chain ->
-                val result = chain.proceed()
-                if (!RuntimeDiagnosticState.enabled) return@Hooker result
-                runCatching {
-                    val activity = chain.thisObject as? Activity ?: return@runCatching
-                    val name = activity.javaClass.name
-                    if (!SettingsAccessibilityNavigationProbe.isSubSettings(name)) {
-                        return@runCatching
-                    }
-                    val intent = if (method.name == "onNewIntent") {
-                        chain.args.firstOrNull() as? Intent
-                    } else activity.intent
-                    recordSettingsSubpage(name, intent, method.name)
-                }.onFailure { record("A11Y_SUBPAGE_CAPTURE_ERROR=${it.javaClass.simpleName}") }
-                result
-            })) installed++
+            if (install(method, A11Y_SUBPAGE_CAPTURE_ID, subpageCaptureHooker(method.name))) installed++
         }
         // AOSP routes preference clicks via SettingsActivity.startPreferencePanel;
         // observing the destination before Activity launch helps on OEM variants.
@@ -118,24 +161,7 @@ class SettingsEntryAuthorityModule : XposedModule() {
             method.name == "startPreferencePanel" &&
                 method.parameterTypes.firstOrNull() == String::class.java
         }.forEach { method ->
-            if (install(method, A11Y_PREF_PANEL_CAPTURE_ID, XposedInterface.Hooker { chain ->
-                if (!RuntimeDiagnosticState.enabled) return@Hooker chain.proceed()
-                runCatching {
-                    val activity = chain.thisObject as? Activity
-                    val source = activity?.javaClass?.name.orEmpty()
-                    val fragment = chain.args.firstOrNull() as? String
-                    if (source.contains("Accessibility", ignoreCase = true) ||
-                        fragment?.contains("Accessibility", ignoreCase = true) == true) {
-                        val args = chain.args.getOrNull(1) as? Bundle
-                        record("A11Y_PREF_PANEL_CAPTURE source=$source " +
-                            "fragment=${SettingsAccessibilityNavigationProbe.safeClassName(fragment) ?: "unknown"} " +
-                            "argKeys=${SettingsAccessibilityNavigationProbe.safeExtraKeys(
-                                runCatching { args?.keySet().orEmpty() }.getOrDefault(emptySet())
-                            )}")
-                    }
-                }
-                chain.proceed()
-            })) installed++
+            if (install(method, A11Y_PREF_PANEL_CAPTURE_ID, prefPanelCaptureHooker())) installed++
         }
         return installed
     }
@@ -167,6 +193,25 @@ class SettingsEntryAuthorityModule : XposedModule() {
      * Reorder only the returned presentation list, never enabled/default dream state.
      * Missing or changed OEM implementations are ignored without side effects.
      */
+    private fun dreamHooker() = XposedInterface.Hooker { chain ->
+        val original = chain.proceed()
+        val values = original as? List<*> ?: return@Hooker original
+        if (values.size < 2) return@Hooker original
+        val userId = AndroidUid.userId(Process.myUid())
+        val ranking = policyProvider.snapshot(userId).priorities(IntentKind.DREAM)
+        if (ranking.isEmpty()) return@Hooker original
+        val ordered = com.yagay.ListCleaner.domain.prioritizeApps(
+            values, ranking,
+            { item ->
+                val component = ReflectionAccess.readField(item, "componentName", "mComponentName")
+                    as? ComponentName
+                component?.packageName.orEmpty()
+            },
+            { userId },
+        )
+        if (ordered == values) original else ArrayList(ordered)
+    }
+
     private fun installDreamOrderingHooks(classLoader: ClassLoader): Int {
         val clazz = runCatching {
             Class.forName("com.android.settingslib.dream.DreamBackend", false, classLoader)
@@ -178,24 +223,7 @@ class SettingsEntryAuthorityModule : XposedModule() {
             method.name == "getDreamInfos" && method.parameterCount == 0 &&
                 List::class.java.isAssignableFrom(method.returnType)
         }.forEach { method ->
-            if (install(method, DREAM_HOOK_ID, XposedInterface.Hooker { chain ->
-                val original = chain.proceed()
-                val values = original as? List<*> ?: return@Hooker original
-                if (values.size < 2) return@Hooker original
-                val userId = AndroidUid.userId(Process.myUid())
-                val ranking = policyProvider.snapshot(userId).priorities(IntentKind.DREAM)
-                if (ranking.isEmpty()) return@Hooker original
-                val ordered = com.yagay.ListCleaner.domain.prioritizeApps(
-                    values, ranking,
-                    { item ->
-                        val component = ReflectionAccess.readField(item, "componentName", "mComponentName")
-                            as? ComponentName
-                        component?.packageName.orEmpty()
-                    },
-                    { userId },
-                )
-                if (ordered == values) original else ArrayList(ordered)
-            })) installed++
+            if (install(method, DREAM_HOOK_ID, dreamHooker())) installed++
         }
         return installed
     }

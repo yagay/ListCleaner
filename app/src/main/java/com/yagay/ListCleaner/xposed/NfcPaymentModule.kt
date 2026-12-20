@@ -12,15 +12,13 @@ import com.yagay.ListCleaner.domain.EntryAuthority
 import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.ManagerIdentity
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
 
 /** Filters the NFC service's authoritative CATEGORY_PAYMENT list. */
-class NfcPaymentModule : XposedModule() {
+internal class NfcPaymentModule(host: XposedHandlerHost) : XposedHandler(host) {
     @Volatile private var processName = ""
     private val installedMethods = ConcurrentHashMap.newKeySet<String>()
 
@@ -33,6 +31,7 @@ class NfcPaymentModule : XposedModule() {
             kinds = NFC_KINDS,
             includePriorities = true,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
     private val runtimeCapture by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -44,19 +43,36 @@ class NfcPaymentModule : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        if (param.isSystemServer || processName.substringBefore(':') != NFC_PACKAGE) {
-            detach()
-            return
-        }
-        record("MODULE_LOADED")
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
+    override fun onHotReloading() {
+        policyProvider.stop()
+        runtimeCapture.shutdown()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        if (handle.id != HOOK_ID) return false
+        handle.replaceHook(paymentServicesHooker())
+        installedMethods.add(method.toGenericString())
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = host.processName
+        if (processName.substringBefore(':') != NFC_PACKAGE) return
+        classLoaders.forEach { installHooks(it, NFC_PACKAGE) }
+        if (installedMethods.isNotEmpty()) policyProvider.start()
+    }
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (param.packageName != NFC_PACKAGE) return
+        installHooks(param.classLoader, param.packageName)
+    }
+
+    private fun installHooks(classLoader: ClassLoader, packageName: String) {
         var installed = 0
-        val classes = discoverManagerClasses(param.classLoader)
+        val classes = discoverManagerClasses(classLoader)
         classes.forEach { clazz ->
             runCatching { clazz.declaredMethods.asSequence().filter(::isPaymentServicesMethod).toList() }
                 .getOrDefault(emptyList())
@@ -76,9 +92,9 @@ class NfcPaymentModule : XposedModule() {
         }
         if (installed > 0) {
             policyProvider.start()
-            record("HOOKS_READY package=${param.packageName} new=$installed total=${installedMethods.size}")
+            record("HOOKS_READY package=$packageName new=$installed total=${installedMethods.size}")
         } else if (installedMethods.isEmpty()) {
-            record("HOOK_FAILED package=${param.packageName} reason=payment_getServices_not_found classes=${classes.joinToString { it.name }}")
+            record("HOOK_FAILED package=$packageName reason=payment_getServices_not_found classes=${classes.joinToString { it.name }}")
         }
     }
 
