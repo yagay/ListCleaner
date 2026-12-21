@@ -119,6 +119,12 @@
         </provider>
 
         <activity android:name=".ui.MainActivity" android:exported="true">
+            <meta-data android:name="com.yagay.ycommon.PLUGIN_ID" android:value="listcleaner" />
+            <meta-data android:name="com.yagay.ycommon.PLUGIN_PROTOCOL" android:value="1" />
+            <intent-filter>
+                <action android:name="com.yagay.ycommon.PLUGIN_ENTRY" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
