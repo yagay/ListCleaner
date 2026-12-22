@@ -1,0 +1,64 @@
+// Pinned source-layout integration; no AGP composite build or duplicate legacy core classes.
+// Copy this build-only loader from YCommon templates/consumer and pin ycommon-runtime.lock.json.
+import groovy.json.JsonSlurper
+import java.nio.channels.FileLock
+
+def lockFile = rootProject.file('ycommon-runtime.lock.json')
+if (!lockFile.isFile()) lockFile = rootProject.file('../ycommon-runtime.lock.json') // Expo generated android/
+def pin = new JsonSlurper().parse(lockFile)
+assert pin.repository == 'yagay/YCommon' && pin.commit ==~ /[0-9a-f]{40}/ && pin.version ==~ /[0-9]+\.[0-9]+\.[0-9]+/
+def legacy = pin.legacyHook == true
+def sdk = legacy ? rootProject.file('common-independent') : rootProject.file(".gradle/ycommon-runtime/${pin.commit}")
+def git = { File dir, List<String> args ->
+    def command = ['git']
+    def cert = System.getenv('CODEX_PROXY_CERT')
+    if(cert && new File(cert).isFile()) command += ['-c',"http.sslCAInfo=${cert}".toString()]
+    command += ['-C',dir.absolutePath] + args
+    def execution = providers.exec { commandLine command }
+    execution.result.get().assertNormalExitValue()
+    execution.standardOutput.asText.get().trim()
+}
+if(!legacy) {
+    sdk.parentFile.mkdirs()
+    // Serialize clone/configuration when multiple Gradle processes share the checkout.
+    new RandomAccessFile(new File(sdk.parentFile,'checkout.lock'),'rw').withCloseable { f ->
+        FileLock lease=f.channel.lock()
+        try {
+            if(!new File(sdk,'.git').exists()) {
+                sdk.mkdirs()
+                git(sdk,['init'])
+                git(sdk,['remote','add','origin','https://github.com/yagay/YCommon.git'])
+                git(sdk,['fetch','--depth=1','origin',pin.commit.toString()])
+                git(sdk,['checkout','--detach','FETCH_HEAD'])
+            }
+        } finally { lease.release() }
+    }
+}
+assert new File(sdk,'.git').exists() : 'YCommon checkout unavailable'
+assert git(sdk,['rev-parse','HEAD']) == pin.commit
+assert git(sdk,['status','--porcelain','--untracked-files=all','--','common-core/src','common-hook/src','common-services/src','common-build/core-sources.json','common-version.json']).isEmpty()
+assert new JsonSlurper().parse(new File(sdk,'common-version.json')).version == pin.version
+def staged = layout.buildDirectory.dir("generated/ycommon-runtime/${pin.commit}")
+if(!legacy) {
+    def primitives = new JsonSlurper().parse(new File(sdk,'common-build/core-sources.json'))
+    def stage = tasks.register('stageYCommonRuntime', Sync) {
+        from(new File(sdk,'common-hook/src/main/java')) { include(primitives as String[]) }
+        into(staged)
+    }
+    tasks.configureEach { t ->
+        if(t.name == 'preBuild' || t.name.startsWith('compile') || t.name.startsWith('extract') || t.name.startsWith('source')) t.dependsOn(stage)
+    }
+}
+android {
+    sourceSets {
+        main {
+            java.srcDir new File(sdk,'common-core/src/main/java')
+            java.srcDir new File(sdk,'common-core/src/android/java')
+            java.srcDir new File(sdk,'common-services/src/main/java')
+            java.srcDir new File(sdk,'common-services/src/android/java')
+            if(!legacy)java.srcDir staged.get().asFile
+            res.srcDir new File(sdk,'common-core/src/main/res')
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}

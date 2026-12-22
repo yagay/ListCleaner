@@ -52,6 +52,8 @@
         <intent><action android:name="android.nfc.cardemulation.action.HOST_APDU_SERVICE"/></intent>
         <intent><action android:name="android.nfc.cardemulation.action.OFF_HOST_APDU_SERVICE"/></intent>
         <intent><action android:name="android.telecom.CallScreeningService"/></intent>
+            <package android:name="com.yagay.YSuite" />
+        <package android:name="com.yagay.YSuite.plugins" />
     </queries>
     <application
         android:name=".ListCleanerApp"
@@ -121,6 +123,8 @@
         <activity android:name=".ui.MainActivity" android:exported="true">
             <meta-data android:name="com.yagay.ycommon.PLUGIN_ID" android:value="listcleaner" />
             <meta-data android:name="com.yagay.ycommon.PLUGIN_PROTOCOL" android:value="1" />
+            <meta-data android:name="com.yagay.ycommon.SDK_VERSION" android:value="0.8.0" />
+            <meta-data android:name="com.yagay.ycommon.CAPABILITIES" android:value="sdk-status,locale,events" />
             <intent-filter>
                 <action android:name="com.yagay.ycommon.PLUGIN_ENTRY" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -130,5 +134,9 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+            <provider android:name="com.yagay.common.sdk.plugin.YPluginRuntimeProvider" android:authorities="${applicationId}.ycommon.runtime" android:exported="false" android:grantUriPermissions="false" />
+        <provider android:name="com.yagay.common.sdk.plugin.YPluginStatusProvider" android:authorities="${applicationId}.ycommon.plugin.status" android:exported="true" android:grantUriPermissions="false" />
+        <provider android:name="com.yagay.common.sdk.plugin.YPluginEventProvider" android:authorities="${applicationId}.ycommon.plugin.events" android:exported="true" android:grantUriPermissions="false" />
+        <activity android:name="com.yagay.common.sdk.plugin.YPluginSettingsActivity" android:exported="true" android:label="YCommon" android:theme="@android:style/Theme.DeviceDefault" />
     </application>
 </manifest>

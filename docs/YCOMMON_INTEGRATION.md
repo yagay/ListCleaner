@@ -1,0 +1,3 @@
+# YCommon 0.8 runtime integration
+
+Uses an immutable YCommon commit bb45e15aaca89fcb7e82f1293693a8df6b6c01de and shared SDK source, preserving package names, permissions, existing Hook entry, configuration and data. The default-process bootstrap exposes SDK state separately from real Hook evidence. Open the shared integration settings from YSuite to opt into locale synchronization and authorize same-signed event peers. API 29+ only; existing lower API support is preserved. Existing business UI uses its own translations; primary Activity locale wrapping: true. Existing business persistence, Hook semantics and privileges are retained; no automatic grant or migration.
