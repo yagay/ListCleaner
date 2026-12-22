@@ -137,6 +137,6 @@
             <provider android:name="com.yagay.common.sdk.plugin.YPluginRuntimeProvider" android:authorities="${applicationId}.ycommon.runtime" android:exported="false" android:grantUriPermissions="false" />
         <provider android:name="com.yagay.common.sdk.plugin.YPluginStatusProvider" android:authorities="${applicationId}.ycommon.plugin.status" android:exported="true" android:grantUriPermissions="false" />
         <provider android:name="com.yagay.common.sdk.plugin.YPluginEventProvider" android:authorities="${applicationId}.ycommon.plugin.events" android:exported="true" android:grantUriPermissions="false" />
-        <activity android:name="com.yagay.common.sdk.plugin.YPluginSettingsActivity" android:exported="true" android:label="YCommon" android:theme="@android:style/Theme.DeviceDefault" />
+        <activity android:name="com.yagay.common.sdk.plugin.YPluginSettingsActivity" android:exported="true" android:label="@string/yc_settings" android:theme="@android:style/Theme.DeviceDefault" />
     </application>
 </manifest>
