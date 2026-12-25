@@ -3,7 +3,6 @@ package com.yagay.ListCleaner.xposed
 import android.appwidget.AppWidgetProviderInfo
 import android.content.ComponentName
 import android.content.Intent
-import android.content.SharedPreferences
 import android.content.pm.ResolveInfo
 import android.os.Binder
 import android.os.Process
@@ -14,8 +13,6 @@ import com.yagay.ListCleaner.domain.AndroidUid
 import com.yagay.ListCleaner.domain.ManagerIdentity
 import com.yagay.ListCleaner.domain.ModuleConfig
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import kotlinx.serialization.json.Json
@@ -24,16 +21,25 @@ import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 
 /** Secondary discovery barrier for Root-managed components. */
-class ComponentDiscoveryFilterModule : XposedModule() {
-    private enum class Surface(val action: String) {
+internal class ComponentDiscoveryFilterModule(host: XposedHandlerHost) : XposedHandler(host) {
+    internal enum class Surface(val action: String) {
         TILE("android.service.quicksettings.action.QS_TILE"),
         SHORTCUT("android.intent.action.CREATE_SHORTCUT"),
         WIDGET("android.appwidget.action.APPWIDGET_UPDATE")
     }
 
+    internal class PreparedDiscovery(
+        val surface: Surface,
+        val fallbackUserId: Int?,
+        val callerUid: Int,
+        val protectedComponents: Set<String>,
+    )
+
     @Volatile private var processName = ""
     @Volatile private var protectedComponents: Set<String> = emptySet()
     @Volatile private var managerAppId: Int = -1
+    internal var delegatedActivityHooks = false
+    internal var delegatedServiceHooks = false
 
     private val installedMethods = ConcurrentHashMap.newKeySet<String>()
     private val listResults = SafeListResultExtractor(::record)
@@ -41,18 +47,10 @@ class ComponentDiscoveryFilterModule : XposedModule() {
     private val preferences by lazy(LazyThreadSafetyMode.PUBLICATION) {
         getRemotePreferences(RuleRepository.REMOTE_PREFS)
     }
-    private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == null || key == PersistentComponentState.REMOTE_KEY || key == RuleRepository.KEY_CONFIG) {
-            refreshPolicy("preference changed")
-        }
-    }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        record("MODULE_LOADED")
     }
-
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
         processName = "system"
@@ -61,15 +59,61 @@ class ComponentDiscoveryFilterModule : XposedModule() {
         installAppWidgetHooks(param.classLoader)
     }
 
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        return when (handle.id) {
+            PMS_HOOK_ID -> {
+                if (isDelegatedMethod(method.name)) return false
+                handle.replaceHook(discoveryQueryHooker(method))
+                installedMethods.add("PMS#${method.toGenericString()}")
+                true
+            }
+            WIDGET_HOOK_ID -> {
+                handle.replaceHook(widgetProviderHooker())
+                installedMethods.add("WIDGET#${method.toGenericString()}")
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun isDelegatedMethod(methodName: String): Boolean =
+        (delegatedActivityHooks && "Activit" in methodName) ||
+            (delegatedServiceHooks && "Service" in methodName)
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = "system"
+        initializePreferences()
+        classLoaders.forEach { loader ->
+            installPackageManagerDiscoveryHooks(loader)
+            installAppWidgetHooks(loader)
+        }
+    }
+
     private fun initializePreferences() {
-        runCatching { preferences.registerOnSharedPreferenceChangeListener(preferenceListener) }
-            .onFailure { Log.w(TAG, "Unable to register discovery preference listener", it) }
+        host.registerPreferenceListener { key ->
+            if (key == null || key == PersistentComponentState.REMOTE_KEY || key == RuleRepository.KEY_CONFIG) {
+                refreshPolicy("preference changed")
+            }
+        }
         refreshPolicy("init")
     }
 
     @Synchronized
     private fun refreshPolicy(reason: String) {
         runCatching {
+            val runtime = RuntimeComponentPolicy.snapshot()
+            if (reason == "preference changed" && runtime.authoritative) {
+                protectedComponents = runtime.protectedComponents
+                managerAppId = runtime.managerAppId
+                if (RuntimeDiagnosticState.enabled) {
+                    record(
+                        "POLICY_READ reason=$reason protected=${protectedComponents.size} " +
+                            "managerAppId=$managerAppId runtimeAuthoritative=true"
+                    )
+                }
+                return@runCatching
+            }
             val config = preferences.getString(RuleRepository.KEY_CONFIG, null)?.let { encoded ->
                 if (encoded.length > RuleRepository.MAX_BACKUP_CHARS) return@let null
                 configJson.decodeFromString(ModuleConfig.serializer(), encoded)
@@ -85,7 +129,7 @@ class ComponentDiscoveryFilterModule : XposedModule() {
             managerAppId = config?.managerAppId ?: -1
             record(
                 "POLICY_READ reason=$reason protected=${protectedComponents.size} " +
-                    "managerAppId=$managerAppId runtimeAuthoritative=${RuntimeComponentPolicy.snapshot().authoritative}"
+                    "managerAppId=$managerAppId runtimeAuthoritative=${runtime.authoritative}"
             )
         }.onFailure { Log.e(TAG, "Unable to refresh discovery policy; keeping previous snapshot", it) }
     }
@@ -113,7 +157,8 @@ class ComponentDiscoveryFilterModule : XposedModule() {
                 .filter { method ->
                     !Modifier.isAbstract(method.modifiers) &&
                         !method.declaringClass.isInterface &&
-                        isDiscoveryQueryMethod(method)
+                        isDiscoveryQueryMethod(method) &&
+                        !isDelegatedMethod(method.name)
                 }
                 .distinctBy(Method::toGenericString)
                 .forEach { method ->
@@ -151,20 +196,38 @@ class ComponentDiscoveryFilterModule : XposedModule() {
         )
     }
 
-    private fun discoveryQueryHooker(method: Method) = XposedInterface.Hooker { chain ->
-        val intent = chain.args.firstOrNull { it is Intent } as? Intent ?: return@Hooker chain.proceed()
-        val surface = surfaceFor(method.name, intent) ?: return@Hooker chain.proceed()
+    internal fun prepareDiscoveryFilter(
+        method: Method,
+        chain: XposedInterface.Chain,
+        binderUid: Int = Binder.getCallingUid(),
+    ): PreparedDiscovery? {
+        val intent = chain.args.firstOrNull { it is Intent } as? Intent ?: return null
+        val surface = surfaceFor(method.name, intent) ?: return null
+        val policy = effectivePolicy()
+        if (policy.protectedComponents.isEmpty()) return null
         val callerUid = HookCallIdentity.packageManagerCallerUid(
             methodName = method.name,
             parameterTypeNames = method.parameterTypes.map { it.name },
             args = chain.args,
-            binderUid = Binder.getCallingUid(),
+            binderUid = binderUid,
         )
-        val policy = effectivePolicy()
-        if (ManagerIdentity.matches(callerUid, policy.managerAppId)) return@Hooker chain.proceed()
+        if (ManagerIdentity.matches(callerUid, policy.managerAppId)) return null
+        return PreparedDiscovery(surface, queryUserId(chain), callerUid, policy.protectedComponents)
+    }
 
+    internal fun filterPreparedResult(original: Any?, prepared: PreparedDiscovery): Any? =
+        filterResolveResult(
+            original = original,
+            surface = prepared.surface,
+            fallbackUserId = prepared.fallbackUserId,
+            callerUid = prepared.callerUid,
+            protectedComponents = prepared.protectedComponents,
+        )
+
+    private fun discoveryQueryHooker(method: Method) = XposedInterface.Hooker { chain ->
+        val prepared = prepareDiscoveryFilter(method, chain) ?: return@Hooker chain.proceed()
         val original = chain.proceed()
-        filterResolveResult(original, surface, queryUserId(chain), callerUid, policy.protectedComponents)
+        filterPreparedResult(original, prepared)
     }
 
     private fun surfaceFor(methodName: String, intent: Intent): Surface? {

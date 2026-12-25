@@ -12,7 +12,6 @@ import com.yagay.ListCleaner.domain.ObservedEntryCacheCodec
 import com.yagay.ListCleaner.domain.DirectShareScanTransfer
 import com.yagay.ListCleaner.domain.SyntheticEntryKeys
 import java.lang.reflect.Method
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -29,9 +28,6 @@ internal object DirectShareActiveScanBridge {
     private const val MAX_DISTINCT_RECORDS = ObservedEntryCacheCodec.MAX_ENTRIES
     private const val STATUS_LIMIT = 200
     private val busy = AtomicBoolean(false)
-    private val executor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "LC-ActiveDirectShare").apply { isDaemon = true }
-    }
     @Volatile private var loader: ClassLoader? = null
     @Volatile private var logger: ((String) -> Unit)? = null
 
@@ -83,7 +79,7 @@ internal object DirectShareActiveScanBridge {
             loader == null || !busy.compareAndSet(false, true)
         ) return false
         state = ScanState(userId, token, "running")
-        executor.execute {
+        val accepted = SharedBackgroundExecutor.execute {
             try {
                 scan(userId, token)
             } catch (error: Throwable) {
@@ -95,6 +91,11 @@ internal object DirectShareActiveScanBridge {
             } finally {
                 busy.set(false)
             }
+        }
+        if (!accepted) {
+            busy.set(false)
+            state = ScanState(userId, token, "failed", error = "shutting_down")
+            return false
         }
         return true
     }

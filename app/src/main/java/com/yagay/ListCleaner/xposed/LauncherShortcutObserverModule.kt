@@ -14,8 +14,6 @@ import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.ObservedEntryRecord
 import com.yagay.ListCleaner.domain.PackageIdentity
 import com.yagay.ListCleaner.domain.SyntheticEntryKeys
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.util.concurrent.Executors
@@ -30,9 +28,11 @@ import java.util.concurrent.TimeUnit
  * Application/package scope is deliberately bounded: unknown launchers still
  * use the existing read-only ShortcutService/Root fallback.
  */
-class LauncherShortcutObserverModule : XposedModule() {
+internal class LauncherShortcutObserverModule(host: XposedHandlerHost) : XposedHandler(host) {
     @Volatile private var processName = ""
     @Volatile private var started = false
+    @Volatile private var registeredLauncher: LauncherApps? = null
+    @Volatile private var registeredCallback: LauncherApps.Callback? = null
     private val main = Handler(Looper.getMainLooper())
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "ListCleaner-LauncherShortcuts").apply { isDaemon = true }
@@ -49,12 +49,35 @@ class LauncherShortcutObserverModule : XposedModule() {
         processName = param.processName
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
+    override fun onHotReloading() {
+        pendingRefresh?.cancel(false)
+        pendingRefresh = null
+        val launcher = registeredLauncher
+        val callback = registeredCallback
+        if (launcher != null && callback != null) {
+            runCatching { launcher.unregisterCallback(callback) }
+        }
+        registeredLauncher = null
+        registeredCallback = null
+        worker.shutdownNow()
+        persistence.shutdown()
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = host.processName
+        val pkg = processName.substringBefore(':')
+        if (pkg !in LAUNCHERS) return
+        scheduleBootstrap()
+    }
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (param.packageName !in LAUNCHERS ||
             processName.substringBefore(':') != param.packageName
         ) return
+        scheduleBootstrap()
+    }
+
+    private fun scheduleBootstrap() {
         // PackageReady timing varies with the LSPosed implementation and OEM
         // Application.attach. Retry obtaining the existing HOME application,
         // rather than hooking every Application in the launcher process.
@@ -74,8 +97,8 @@ class LauncherShortcutObserverModule : XposedModule() {
             // A HOME role may be granted only after user unlock or launcher
             // selection. Start the observer now, but the scan itself will not
             // query without host permission. Periodic retries handle that case.
-            val host = runCatching { launcher.hasShortcutHostPermission() }.getOrDefault(false)
-            if (!host) recordDiagnostic("OBSERVER_DEFERRED reason=shortcut_host_permission_missing")
+            val hostPerm = runCatching { launcher.hasShortcutHostPermission() }.getOrDefault(false)
+            if (!hostPerm) recordDiagnostic("OBSERVER_DEFERRED reason=shortcut_host_permission_missing")
             started = true
             start(context.applicationContext, launcher)
         }
@@ -95,26 +118,37 @@ class LauncherShortcutObserverModule : XposedModule() {
                 packageName: String, shortcuts: MutableList<ShortcutInfo>, user: UserHandle,
             ) = refreshSoon()
         }
-        runCatching { launcher.registerCallback(callback, main) }.onFailure {
+        runCatching {
+            launcher.registerCallback(callback, main)
+            registeredLauncher = launcher
+            registeredCallback = callback
+        }.onFailure {
             record("CALLBACK_UNAVAILABLE error=${it.javaClass.simpleName}")
         }
         // Query once on startup, then refresh on broadcasts and periodically in
         // case a ShortcutService event was missed while the launcher was idle.
         refreshSoon()
-        worker.scheduleWithFixedDelay({ scan(context, launcher) },
-            REFRESH_MINUTES, REFRESH_MINUTES, TimeUnit.MINUTES)
+        worker.scheduleWithFixedDelay({
+            val power = runCatching { context.getSystemService(android.os.PowerManager::class.java) }.getOrNull()
+            if (power != null && !power.isInteractive) return@scheduleWithFixedDelay
+            scan(context, launcher)
+        }, REFRESH_MINUTES, REFRESH_MINUTES, TimeUnit.MINUTES)
         record("OBSERVER_READY launcher=${context.packageName}")
     }
 
+    private var pendingRefresh: java.util.concurrent.ScheduledFuture<*>? = null
+
+    @Synchronized
     private fun refreshSoon() {
-        if (!worker.isShutdown) worker.execute {
-            // Coalesce frequent callbacks without blocking launcher/UI threads.
-            if (System.currentTimeMillis() - lastScan >= MIN_SCAN_INTERVAL_MS) {
-                val context = currentApplication()
-                val launcher = context?.getSystemService(LauncherApps::class.java)
-                if (context != null && launcher != null) scan(context, launcher)
-            }
-        }
+        if (worker.isShutdown) return
+        pendingRefresh?.cancel(false)
+        val elapsed = System.currentTimeMillis() - lastScan
+        val delayMs = (MIN_SCAN_INTERVAL_MS - elapsed).coerceAtLeast(1_500L)
+        pendingRefresh = worker.schedule({
+            val context = currentApplication()
+            val launcher = context?.getSystemService(LauncherApps::class.java)
+            if (context != null && launcher != null) scan(context, launcher)
+        }, delayMs, TimeUnit.MILLISECONDS)
     }
 
     @Volatile private var lastScan: Long = 0L
@@ -214,8 +248,8 @@ class LauncherShortcutObserverModule : XposedModule() {
 
     private companion object {
         const val TAG = "ListCleaner.LauncherObserver"
-        const val REFRESH_MINUTES = 4L
-        const val MIN_SCAN_INTERVAL_MS = 4_000L
+        const val REFRESH_MINUTES = 180L
+        const val MIN_SCAN_INTERVAL_MS = 10_000L
         const val MAX_SHORTCUTS = 1024
         val LAUNCHERS = setOf(
             "com.android.launcher", "com.android.launcher3",

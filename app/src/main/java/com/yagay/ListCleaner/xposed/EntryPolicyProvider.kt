@@ -18,6 +18,7 @@ internal class EntryPolicyProvider(
     kinds: Set<IntentKind>,
     includePriorities: Boolean = true,
     record: (String) -> Unit,
+    registerListener: (((String?) -> Unit) -> Unit)? = null,
 ) {
     private val ownedKinds = kinds.toSet()
     private val fallback = RemoteEntryPolicyFallback(
@@ -34,6 +35,7 @@ internal class EntryPolicyProvider(
             else emptyMap()
         },
         record = record,
+        registerListener = registerListener,
     )
 
     @Volatile
@@ -46,6 +48,11 @@ internal class EntryPolicyProvider(
             fallback.start()
             started = true
         }
+    }
+
+    fun stop() {
+        fallback.stop()
+        started = false
     }
 
     fun snapshot(userId: Int = 0): RuntimeComponentPolicySnapshot {
