@@ -9,7 +9,6 @@ import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshot
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshotCodec
-import java.util.concurrent.Executors
 
 /**
  * Captures only component and package identifiers. Never write Hook RemotePreferences:
@@ -19,9 +18,6 @@ import java.util.concurrent.Executors
 internal class RuntimeInterfaceCaptureWriter(
     private val record: (String) -> Unit,
 ) {
-    private val executor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "ListCleaner-InterfaceCapture").apply { isDaemon = true }
-    }
     private val diagnosticLimiter = HookDiagnosticRateLimiter()
     private val failureLimiter = HookDiagnosticRateLimiter(maxEventsPerWindow = 4, windowMillis = 60_000L)
     private var lastKey = ""
@@ -63,7 +59,7 @@ internal class RuntimeInterfaceCaptureWriter(
                 uniqueComponents.size > RuntimeInterfaceSnapshotCodec.MAX_PACKAGES,
         )
         // Bind to immutable identifiers before enqueue: never retain a Resolver Activity.
-        executor.execute {
+        SharedBackgroundExecutor.execute {
             runCatching {
                 val encoded = RuntimeInterfaceSnapshotCodec.encode(snapshot)
                 if (encoded.isBlank()) {
@@ -106,6 +102,12 @@ internal class RuntimeInterfaceCaptureWriter(
                     recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=user_locked")
                     return@execute
                 }
+                // Never cold-start the manager UI process from system_server just to write a
+                // passive capture snapshot; ColorOS kills it immediately and triggers am_wtf.
+                if (android.os.Process.myUid() == android.os.Process.SYSTEM_UID && !isManagerRunning(ctx)) {
+                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=manager_not_running")
+                    return@execute
+                }
                 @Suppress("DEPRECATION")
                 val providerInfo = runCatching {
                     ctx.packageManager.resolveContentProvider(RuntimeCaptureContract.AUTHORITY, 0)
@@ -119,12 +121,19 @@ internal class RuntimeInterfaceCaptureWriter(
                     putString(RuntimeCaptureContract.KEY_SNAPSHOT, encoded)
                     putBoolean(RuntimeCaptureContract.KEY_ORDERED, resolverOrdered)
                 }
-                val result = ctx.contentResolver.call(
-                    Uri.parse("content://${RuntimeCaptureContract.AUTHORITY}"),
-                    RuntimeCaptureContract.METHOD_PUBLISH, null, extras
-                )
+                val uri = Uri.parse("content://${RuntimeCaptureContract.AUTHORITY}")
+                val client = ctx.contentResolver.acquireUnstableContentProviderClient(uri)
+                if (client == null) {
+                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=client_unavailable")
+                    return@execute
+                }
+                val result = try {
+                    client.call(RuntimeCaptureContract.METHOD_PUBLISH, null, extras)
+                } finally {
+                    client.close()
+                }
                 if (result?.getBoolean("accepted", false) != true) {
-                    recordFailure("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=receiver_rejected")
+                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=receiver_rejected")
                     return@execute
                 }
                 lastKey = key
@@ -134,8 +143,8 @@ internal class RuntimeInterfaceCaptureWriter(
             }.onFailure {
                 val unknownUri = it is IllegalArgumentException &&
                     it.message?.contains("Unknown", ignoreCase = true) == true
-                if (unknownUri) {
-                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=provider_unknown")
+                if (unknownUri || it is android.os.DeadObjectException) {
+                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=${if (unknownUri) "provider_unknown" else "provider_died"}")
                 } else {
                     val detail = it.message?.replace('\n', ' ')?.take(120) ?: "none"
                     recordFailure("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=${it.javaClass.name} message=$detail")
@@ -153,6 +162,10 @@ internal class RuntimeInterfaceCaptureWriter(
         if (failureLimiter.allow(message)) record(message)
     }
 
+    fun shutdown() {
+        // SharedBackgroundExecutor is shut down once by ListCleanerModule.onHotReloading().
+    }
+
     /** Works in both the system_server hook and the standalone IntentResolver process. */
     private fun findFrameworkContext(): Context? = runCatching {
         val threadClass = Class.forName("android.app.ActivityThread")
@@ -166,3 +179,10 @@ internal class RuntimeInterfaceCaptureWriter(
         }
     }.getOrNull()
 }
+
+internal fun isManagerRunning(ctx: Context): Boolean = runCatching {
+    val am = ctx.getSystemService(android.app.ActivityManager::class.java) ?: return false
+    am.runningAppProcesses?.any { proc ->
+        proc.processName == "com.yagay.ListCleaner"
+    } == true
+}.getOrDefault(false)

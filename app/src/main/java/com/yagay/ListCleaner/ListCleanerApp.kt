@@ -391,9 +391,15 @@ class ListCleanerApp : Application(), XposedServiceHelper.OnServiceListener {
                 }
 
                 val revision = rules.revision.value
-                val config = rules.remoteSnapshot().copy(
+                val baseConfig = rules.remoteSnapshot().copy(
                     rootDisabledComponents = PersistentComponentStore(this@ListCleanerApp).disabledKeys()
                 ).validated()
+                val remoteEncoded = prefs.getString(RuleRepository.KEY_CONFIG, null)
+                val config = preserveDerivedVisibilityOnColdStart(
+                    revision = revision,
+                    local = baseConfig,
+                    remoteEncoded = remoteEncoded,
+                )
                 val encoded = json.encodeToString(ModuleConfig.serializer(), config)
                 require(encoded.length <= RuleRepository.MAX_BACKUP_CHARS) {
                     getString(R.string.runtime_config_transfer_too_large)
@@ -414,7 +420,6 @@ class ListCleanerApp : Application(), XposedServiceHelper.OnServiceListener {
                         BuildConfig.VERSION_CODE.toLong()
                     )
                 }
-                val remoteEncoded = prefs.getString(RuleRepository.KEY_CONFIG, null)
                 if (remoteEncoded != encoded) {
                     check(writeRemoteSnapshot(prefs, encoded)) {
                         getString(
@@ -509,6 +514,30 @@ class ListCleanerApp : Application(), XposedServiceHelper.OnServiceListener {
             )
         }
         synchronize()
+    }
+
+    private fun preserveDerivedVisibilityOnColdStart(
+        revision: Long,
+        local: ModuleConfig,
+        remoteEncoded: String?,
+    ): ModuleConfig {
+        if (revision != 0L || remoteEncoded.isNullOrBlank()) return local
+        if (local.visibilityCompat.fullPackages.isNotEmpty() ||
+            local.userSpaces.values.any { it.visibilityCompat.fullPackages.isNotEmpty() }
+        ) return local
+        val remote = runCatching {
+            json.decodeFromString(ModuleConfig.serializer(), remoteEncoded).validated()
+        }.getOrNull() ?: return local
+        val hasDerivedRemote = remote.visibilityCompat.fullPackages.isNotEmpty() ||
+            remote.userSpaces.values.any { it.visibilityCompat.fullPackages.isNotEmpty() }
+        if (!hasDerivedRemote) return local
+        val remoteWithoutDerived = remote.copy(
+            visibilityCompat = remote.visibilityCompat.copy(fullPackages = emptyMap()),
+            userSpaces = remote.userSpaces.mapValues { (_, space) ->
+                space.copy(visibilityCompat = space.visibilityCompat.copy(fullPackages = emptyMap()))
+            },
+        )
+        return if (remoteWithoutDerived == local) remote else local
     }
 
     private companion object {

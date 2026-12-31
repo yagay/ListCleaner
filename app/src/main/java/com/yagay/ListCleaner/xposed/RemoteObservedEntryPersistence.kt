@@ -12,7 +12,6 @@ import com.yagay.ListCleaner.domain.ObservedEntryCacheCodec
 import com.yagay.ListCleaner.domain.ObservedEntryRecord
 import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 
 /**
  * Persists runtime-observed entries via RemotePreferences when writable, or falls back to
@@ -27,9 +26,6 @@ internal class RemoteObservedEntryPersistence(
     private var remotePrefsReadOnly = false
     private val lastPublishedByScope = ConcurrentHashMap<String, String>()
     private val failureLimiter = HookDiagnosticRateLimiter(maxEventsPerWindow = 4, windowMillis = 60_000L)
-    private val executor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "ListCleaner-ObservedCache").apply { isDaemon = true }
-    }
 
     /**
      * Delta-style observations are isolated by kind so independent Xposed processes never race on
@@ -64,10 +60,11 @@ internal class RemoteObservedEntryPersistence(
     fun replaceKind(kind: IntentKind, entries: Collection<ObservedEntryRecord>, userId: Int = 0): Boolean {
         val scoped = entries.mapNotNull(ObservedEntryRecord::validatedOrNull)
             .filter { it.kind == kind.name && it.userId == userId }
+        val signature = contentSignature(scoped)
+        val scopeKey = "${kind.name}:$userId"
+        if (lastPublishedByScope[scopeKey] == signature) return true
         val encoded = ObservedEntryCacheCodec.encode(scoped)
         if (encoded.length > ObservedEntryCacheCodec.MAX_ENCODED_CHARS) return false
-        val scopeKey = "${kind.name}:$userId"
-        if (lastPublishedByScope[scopeKey] == encoded) return true
 
         if (!remotePrefsReadOnly) {
             val writeResult = runCatching {
@@ -77,7 +74,7 @@ internal class RemoteObservedEntryPersistence(
             }
             if (writeResult.isSuccess) {
                 if (writeResult.getOrDefault(false)) {
-                    lastPublishedByScope[scopeKey] = encoded
+                    lastPublishedByScope[scopeKey] = signature
                     return true
                 }
             } else {
@@ -90,7 +87,7 @@ internal class RemoteObservedEntryPersistence(
                 }
             }
         }
-        publishReplaceViaProvider(kind, userId, encoded, scopeKey)
+        publishReplaceViaProvider(kind, userId, encoded, scopeKey, signature)
         return true
     }
 
@@ -128,11 +125,12 @@ internal class RemoteObservedEntryPersistence(
         userId: Int,
         encoded: String,
         scopeKey: String,
+        signature: String,
     ) {
         if (encoded.length > RuntimeCaptureContract.MAX_IPC_CHARS) return
-        executor.execute {
+        SharedBackgroundExecutor.execute {
             if (sendToProvider(RuntimeCaptureContract.OP_REPLACE_KIND, kind, userId, encoded)) {
-                lastPublishedByScope[scopeKey] = encoded
+                lastPublishedByScope[scopeKey] = signature
             }
         }
     }
@@ -145,14 +143,21 @@ internal class RemoteObservedEntryPersistence(
         val encoded = ObservedEntryCacheCodec.encode(entries)
         if (encoded.isBlank() || encoded.length > RuntimeCaptureContract.MAX_IPC_CHARS) return
         val digestKey = "merge:${kind.name}:$userId"
-        val signature = entries.joinToString("|") { it.key }
+        val signature = contentSignature(entries)
         if (lastPublishedByScope[digestKey] == signature) return
-        executor.execute {
+        SharedBackgroundExecutor.execute {
             if (sendToProvider(RuntimeCaptureContract.OP_MERGE, kind, userId, encoded)) {
                 lastPublishedByScope[digestKey] = signature
             }
         }
     }
+
+    private fun contentSignature(entries: Collection<ObservedEntryRecord>): String =
+        entries.asSequence()
+            .sortedBy { it.key }
+            .joinToString("\n") {
+                "${it.key}|${it.label}|${it.activityClass.orEmpty()}|${it.directShareFamilies.sorted().joinToString(",")}"
+            }
 
     private fun sendToProvider(op: String, kind: IntentKind, userId: Int, encoded: String): Boolean {
         val ctx = contextProvider()?.let { it.applicationContext ?: it } ?: return false
@@ -161,6 +166,9 @@ internal class RemoteObservedEntryPersistence(
             userManager?.isUserUnlocked(UserHandle.getUserHandleForUid(0))
         }.getOrNull() ?: userManager?.isUserUnlocked
         if (user0Unlocked == false) return false
+        if (android.os.Process.myUid() == android.os.Process.SYSTEM_UID && !isManagerRunning(ctx)) {
+            return false
+        }
         @Suppress("DEPRECATION")
         val resolved = runCatching {
             ctx.packageManager.resolveContentProvider(RuntimeCaptureContract.AUTHORITY, 0)
@@ -173,15 +181,17 @@ internal class RemoteObservedEntryPersistence(
                 putInt(RuntimeCaptureContract.KEY_OBSERVED_USER, userId)
                 putString(RuntimeCaptureContract.KEY_OBSERVED_ENTRIES, encoded)
             }
-            val result = ctx.contentResolver.call(
-                Uri.parse("content://${RuntimeCaptureContract.AUTHORITY}"),
-                RuntimeCaptureContract.METHOD_PUBLISH_OBSERVED,
-                null,
-                extras,
-            )
+            val uri = Uri.parse("content://${RuntimeCaptureContract.AUTHORITY}")
+            val client = ctx.contentResolver.acquireUnstableContentProviderClient(uri)
+                ?: return@runCatching false
+            val result = try {
+                client.call(RuntimeCaptureContract.METHOD_PUBLISH_OBSERVED, null, extras)
+            } finally {
+                client.close()
+            }
             result?.getBoolean("accepted", false) == true
         }.onFailure { error ->
-            if (error !is IllegalArgumentException) {
+            if (error !is IllegalArgumentException && error !is android.os.DeadObjectException) {
                 recordFailure(
                     "OBSERVED_CACHE_WRITE_FAILED kind=${kind.name} error=${error.javaClass.name}"
                 )
@@ -191,6 +201,10 @@ internal class RemoteObservedEntryPersistence(
 
     private fun recordFailure(message: String) {
         if (failureLimiter.allow(message)) record(message)
+    }
+
+    fun shutdown() {
+        // SharedBackgroundExecutor is shut down once by ListCleanerModule.onHotReloading().
     }
 
     private companion object {

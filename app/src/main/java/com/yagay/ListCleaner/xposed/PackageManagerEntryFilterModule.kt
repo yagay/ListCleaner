@@ -24,8 +24,6 @@ import com.yagay.ListCleaner.domain.prioritizeApps
 import com.yagay.ListCleaner.domain.systemServiceEntryKind
 import com.yagay.ListCleaner.domain.webTargetKind
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.io.File
@@ -33,15 +31,32 @@ import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
 
 /** Shared non-destructive PackageManager entry filter for role/activity/provider/service surfaces. */
-class PackageManagerEntryFilterModule : XposedModule() {
-    private data class QuerySpec(
+internal class PackageManagerEntryFilterModule(
+    host: XposedHandlerHost,
+    private val discoveryFilter: ComponentDiscoveryFilterModule? = null,
+) : XposedHandler(host) {
+    internal data class QuerySpec(
         val kind: IntentKind,
         val component: (ResolveInfo) -> ComponentInfo?,
         val matchByPackage: Boolean = false,
         val eligible: (ResolveInfo, ComponentInfo) -> Boolean = { _, _ -> true },
     )
 
+    internal class PreparedEntryQuery(
+        val intent: Intent,
+        val spec: QuerySpec,
+        val binderUid: Int,
+        val binderPid: Int,
+        val callerUid: Int,
+        val targetUserId: Int,
+        val policy: RuntimeComponentPolicySnapshot,
+        val callerProcess: String?,
+        val selected: Set<String>,
+        val priorities: List<String>,
+    )
+
     @Volatile private var processName = ""
+    internal var delegatedActivityHooks = false
     private val installedMethods = ConcurrentHashMap.newKeySet<String>()
     private val listResults = SafeListResultExtractor(::record)
     private val runtimeCapture by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -56,20 +71,38 @@ class PackageManagerEntryFilterModule : XposedModule() {
             kinds = PM_ENTRY_KINDS,
             includePriorities = true,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        record("MODULE_LOADED")
     }
-
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
         processName = "system"
         policyProvider.start()
         installHooks(param.classLoader)
+    }
+
+    override fun onHotReloading() {
+        policyProvider.stop()
+        runtimeCapture.shutdown()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        if (handle.id != HOOK_ID) return false
+        if (delegatedActivityHooks && "Activit" in method.name) return false
+        handle.replaceHook(entryHooker(method))
+        installedMethods.add(method.toGenericString())
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = "system"
+        policyProvider.start()
+        classLoaders.forEach(::installHooks)
     }
 
     private fun installHooks(classLoader: ClassLoader) {
@@ -96,6 +129,7 @@ class PackageManagerEntryFilterModule : XposedModule() {
     }
 
     private fun isSupportedQuery(method: Method): Boolean {
+        if (delegatedActivityHooks && "Activit" in method.name) return false
         if (method.parameterTypes.none { Intent::class.java.isAssignableFrom(it) }) return false
         val supportedResult = List::class.java.isAssignableFrom(method.returnType) ||
             method.returnType.name.endsWith("ParceledListSlice")
@@ -163,10 +197,13 @@ class PackageManagerEntryFilterModule : XposedModule() {
         )
     }
 
-    private fun entryHooker(method: Method) = XposedInterface.Hooker { chain ->
-        val intent = chain.args.firstOrNull { it is Intent } as? Intent ?: return@Hooker chain.proceed()
-        val spec = querySpec(method, intent) ?: return@Hooker chain.proceed()
-        val binderUid = Binder.getCallingUid()
+    internal fun prepareEntryQuery(
+        method: Method,
+        chain: XposedInterface.Chain,
+        binderUid: Int = Binder.getCallingUid(),
+    ): PreparedEntryQuery? {
+        val intent = chain.args.firstOrNull { it is Intent } as? Intent ?: return null
+        val spec = querySpec(method, intent) ?: return null
         val binderPid = Binder.getCallingPid()
         val callerUid = HookCallIdentity.packageManagerCallerUid(
             methodName = method.name,
@@ -180,7 +217,7 @@ class PackageManagerEntryFilterModule : XposedModule() {
         ) ?: run {
             // Do not apply user 0 filters to a cross-profile query with unknown user.
             recordDiagnostic("QUERY_SKIP kind=${spec.kind} reason=unknown_target_user callerUid=$callerUid")
-            return@Hooker chain.proceed()
+            return null
         }
         val policy = policyProvider.snapshot(targetUserId)
         // A manager API preview can request the real filtered PackageManager service/provider
@@ -190,13 +227,15 @@ class PackageManagerEntryFilterModule : XposedModule() {
             intent.getBooleanExtra(
                 com.yagay.ListCleaner.domain.RuntimeProtocol.EXTRA_MANAGER_PREVIEW_QUERY, false
             )
-        if (managerCaller && !managerPreview) return@Hooker chain.proceed()
+        if (managerCaller && !managerPreview) return null
         val selected = policy.selected(spec.kind)
         val priorities = policy.priorities(spec.kind)
-        if (selected.isEmpty() && priorities.isEmpty()) return@Hooker chain.proceed()
+        if (selected.isEmpty() && priorities.isEmpty()) return null
 
-        val callerProcess = callerProcessName(binderPid)
         val ordinaryCaller = FilterPolicy.ordinaryAppCaller(callerUid)
+        val callerProcess = if (!ordinaryCaller || RuntimeDiagnosticState.enabled) {
+            callerProcessName(binderPid)
+        } else null
         val privilegedConfigurationUi = !ordinaryCaller && isExternalConfigurationUiCaller(binderPid, callerProcess)
         val packageManagerIsAuthority = spec.kind.entryAuthority() == EntryAuthority.PACKAGE_MANAGER
         val mayFilterPrivilegedUi = privilegedConfigurationUi && packageManagerIsAuthority
@@ -206,18 +245,35 @@ class PackageManagerEntryFilterModule : XposedModule() {
                     "action=${(intent.selector ?: intent).action} callerUid=$callerUid binderUid=$binderUid " +
                     "callerPid=$binderPid callerProcess=${callerProcess ?: "unknown"}"
             )
-            return@Hooker chain.proceed()
+            return null
         }
 
-        val selectedPackages = if (spec.matchByPackage) policy.selectedPackages(spec.kind) else emptySet()
         recordDiagnostic(
             "QUERY kind=${spec.kind} action=${(intent.selector ?: intent).action} callerUid=$callerUid " +
                 "callerPid=$binderPid callerProcess=${callerProcess ?: "unknown"} " +
                 "match=${if (spec.matchByPackage) "package" else "component"} selected=${selected.size}"
         )
+        return PreparedEntryQuery(
+            intent = intent,
+            spec = spec,
+            binderUid = binderUid,
+            binderPid = binderPid,
+            callerUid = callerUid,
+            targetUserId = targetUserId,
+            policy = policy,
+            callerProcess = callerProcess,
+            selected = selected,
+            priorities = priorities,
+        )
+    }
 
-        val original = chain.proceed()
-        val result = listResults.extract(original) ?: return@Hooker original
+    internal fun filterPreparedEntry(original: Any?, prepared: PreparedEntryQuery): Any? {
+        val result = listResults.extract(original) ?: return original
+        val spec = prepared.spec
+        val policy = prepared.policy
+        val selected = prepared.selected
+        val priorities = prepared.priorities
+        val selectedPackages = if (spec.matchByPackage) policy.selectedPackages(spec.kind) else emptySet()
         var removed = 0
         val filtered = if (policy.modeFor(spec.kind) == DisplayMode.SHOW_ALL || selected.isEmpty()) {
             result.values
@@ -251,28 +307,46 @@ class PackageManagerEntryFilterModule : XposedModule() {
         runtimeCapture.publish(
             kind = spec.kind,
             source = "PACKAGE_MANAGER_FILTERED_RETURN",
-            userId = targetUserId,
+            userId = prepared.targetUserId,
             packages = ordered.mapNotNull { value ->
                 (value as? ResolveInfo)?.let(spec.component)?.packageName
             },
             components = ordered.mapNotNull { value ->
                 (value as? ResolveInfo)?.let(spec.component)?.let { it.packageName + "/" + it.name }
             },
-            callerPackage = callerProcess.orEmpty(),
-            callerUid = callerUid,
-            requestAction = (intent.selector ?: intent).action.orEmpty(),
-            requestMimeType = (intent.selector ?: intent).type.orEmpty(),
+            callerPackage = prepared.callerProcess.orEmpty(),
+            callerUid = prepared.callerUid,
+            requestAction = (prepared.intent.selector ?: prepared.intent).action.orEmpty(),
+            requestMimeType = (prepared.intent.selector ?: prepared.intent).type.orEmpty(),
             requestHost = com.yagay.ListCleaner.domain.normalizeBrowserHost(
-                (intent.selector ?: intent).data?.host
+                (prepared.intent.selector ?: prepared.intent).data?.host
             ).orEmpty(),
         )
-        if (removed == 0 && ordered == result.values) return@Hooker original
+        if (removed == 0 && ordered == result.values) return original
         recordDiagnostic(
-            "RESULT kind=${spec.kind} callerUid=$callerUid before=${result.values.size} " +
+            "RESULT kind=${spec.kind} callerUid=${prepared.callerUid} before=${result.values.size} " +
                 "after=${ordered.size} removed=$removed priorities=${priorities.size} " +
                 "emptyAllowed=${ordered.isEmpty()}"
         )
-        result.rebuild(ordered)
+        return result.rebuild(ordered)
+    }
+
+    private fun entryHooker(method: Method) = XposedInterface.Hooker { chain ->
+        val binderUid = Binder.getCallingUid()
+        val discoveryPrepared = if ("Service" in method.name) {
+            discoveryFilter?.prepareDiscoveryFilter(method, chain, binderUid)
+        } else null
+        val entryPrepared = prepareEntryQuery(method, chain, binderUid)
+        if (discoveryPrepared == null && entryPrepared == null) return@Hooker chain.proceed()
+
+        var result = chain.proceed()
+        if (discoveryPrepared != null) {
+            result = discoveryFilter!!.filterPreparedResult(result, discoveryPrepared)
+        }
+        if (entryPrepared != null) {
+            result = filterPreparedEntry(result, entryPrepared)
+        }
+        result
     }
 
     private fun isExternalConfigurationUiCaller(pid: Int, process: String?): Boolean {

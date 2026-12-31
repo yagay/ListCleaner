@@ -136,24 +136,136 @@ class ListCleanerModule : XposedModule() {
         getRemotePreferences(RuleRepository.REMOTE_PREFS)
     }
 
+    private val preferenceHub = SharedPreferenceEventHub()
+    @Volatile private var coreEnabled = false
+    @Volatile private var handlers: List<XposedModuleHandler> = emptyList()
+    @Volatile private var handlerHost: XposedHandlerHost? = null
+    @Volatile private var discoveryFilterHandler: ComponentDiscoveryFilterModule? = null
+    @Volatile private var pmEntryFilterHandler: PackageManagerEntryFilterModule? = null
+    @Volatile private var shortcutSurfaceHandler: ShortcutSurfaceModule? = null
+
     private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == null || key == RuleRepository.KEY_CONFIG ||
-            (key in RuleRepository.SYNCED_KEYS && !preferences.contains(RuleRepository.KEY_CONFIG))) {
+        if (coreEnabled &&
+            (key == null || key == RuleRepository.KEY_CONFIG ||
+                (key in RuleRepository.SYNCED_KEYS && !preferences.contains(RuleRepository.KEY_CONFIG)))
+        ) {
             refreshRulesSafely("preference changed")
+        }
+        // Dispatch after ListCleanerModule updates RuntimeComponentPolicy so system_server
+        // handlers see the already-parsed authoritative policy and skip duplicate JSON parses.
+        preferenceHub.dispatch(key)
+    }
+
+    private fun buildHandlers(isSystemServer: Boolean, process: String): List<XposedModuleHandler> {
+        val base = process.substringBefore(':')
+        discoveryFilterHandler = null
+        pmEntryFilterHandler = null
+        shortcutSurfaceHandler = null
+        val host = XposedHandlerHost(
+            api = this,
+            preferencesProvider = { preferences },
+            sharedListenerRegistrar = { callback ->
+                preferenceHub.add(callback)
+                if (!listenerRegistered) ensurePreferenceListener()
+            },
+            isSystemServer = isSystemServer,
+            processName = process,
+        )
+        handlerHost = host
+        val result = mutableListOf<XposedModuleHandler>()
+        if (isSystemServer) {
+            val discovery = ComponentDiscoveryFilterModule(host).apply {
+                delegatedActivityHooks = true
+                delegatedServiceHooks = true
+            }
+            val pmEntry = PackageManagerEntryFilterModule(host, discovery).apply {
+                delegatedActivityHooks = true
+            }
+            val shortcutSurface = ShortcutSurfaceModule(host)
+            discoveryFilterHandler = discovery
+            pmEntryFilterHandler = pmEntry
+            shortcutSurfaceHandler = shortcutSurface
+            result += ComponentStateGuardModule(host)
+            result += discovery
+            result += pmEntry
+            result += SystemManagerEntryFilterModule(host)
+            result += shortcutSurface
+        } else {
+            if (process == "system:ui" || process == SYSTEM_UI_PACKAGE || base in CHOOSER_HOST_PROCESSES) {
+                result += DirectShareConsistencyModule(host)
+                result += PackageScopedResolverFilterModule(host)
+            }
+            if (process == "com.android.settings") {
+                result += CombinedProviderSettingsModule(host)
+                result += SettingsEntryAuthorityModule(host)
+            }
+            if (process == SYSTEM_UI_PACKAGE || process == "com.android.settings") {
+                result += AospSurfaceFilterModule(host)
+            }
+            if (base in DOCUMENTS_UI_PACKAGES) {
+                result += DocumentsUiRootsModule(host)
+            }
+            if (base == NFC_PACKAGE) {
+                result += NfcPaymentModule(host)
+            }
+            if (looksLikeRoleController(base)) {
+                result += RoleControllerModule(host)
+            }
+            if (com.yagay.ListCleaner.domain.EmbeddedDirectShareProfiles.matching(base).isNotEmpty()) {
+                result += EmbeddedDirectShareModule(host)
+            }
+            if (base in LAUNCHER_PACKAGES) {
+                result += LauncherShortcutObserverModule(host)
+            }
+        }
+        return result
+    }
+
+    private fun needsCoreModule(isSystemServer: Boolean, process: String): Boolean {
+        if (isSystemServer) return true
+        val base = process.substringBefore(':')
+        return process == "system:ui" ||
+            process == SYSTEM_UI_PACKAGE ||
+            base == FRAMEWORK_PACKAGE ||
+            base == INTENT_RESOLVER_PACKAGE
+    }
+
+    private fun ensurePreferenceListener() {
+        if (listenerRegistered) return
+        synchronized(this) {
+            if (listenerRegistered) return
+            runCatching {
+                preferences.registerOnSharedPreferenceChangeListener(preferenceListener)
+                listenerRegistered = true
+            }.onFailure { Log.e(TAG, "Preference listener registration failed", it) }
         }
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
         systemServer = param.isSystemServer
-        record("MODULE_LOADED version=${BuildConfig.VERSION_CODE} systemServer=$systemServer frameworkLog=direct-api")
+        coreEnabled = needsCoreModule(systemServer, processName)
+        handlers = buildHandlers(systemServer, processName)
+        if (!coreEnabled && handlers.isEmpty()) {
+            detach()
+            return
+        }
+        handlers.forEach { it.onModuleLoaded(param) }
+        record(
+            "MODULE_LOADED version=${BuildConfig.VERSION_CODE} systemServer=$systemServer " +
+                "core=$coreEnabled handlers=${handlers.size} hotReload=api102 frameworkLog=direct-api"
+        )
     }
 
     @Synchronized override fun onHotReloading(param: HotReloadingParam): Boolean {
+        handlers.forEach { runCatching { it.onHotReloading() } }
+        preferenceHub.clear()
         if (listenerRegistered) {
-            preferences.unregisterOnSharedPreferenceChangeListener(preferenceListener)
+            runCatching { preferences.unregisterOnSharedPreferenceChangeListener(preferenceListener) }
             listenerRegistered = false
         }
+        resolverOrderCapture.shutdown()
+        SharedBackgroundExecutor.shutdown()
         record("HOT_RELOAD_RETIRING version=${BuildConfig.VERSION_CODE}")
         return true
     }
@@ -161,22 +273,29 @@ class ListCleanerModule : XposedModule() {
     override fun onHotReloaded(param: HotReloadedParam) {
         processName = param.processName
         systemServer = param.isSystemServer
+        coreEnabled = needsCoreModule(systemServer, processName)
+        handlers = buildHandlers(systemServer, processName)
         val loaders = linkedSetOf<ClassLoader>()
         try {
-            val reloadBaseProcess = processName.substringBefore(':')
-            val expectedQueryHookId = when {
-                systemServer -> "$HOOK_ID-system"
-                reloadBaseProcess == FRAMEWORK_PACKAGE || reloadBaseProcess == INTENT_RESOLVER_PACKAGE -> "$HOOK_ID-resolver"
-                reloadBaseProcess == SYSTEM_SCOPE_PACKAGE -> null
-                else -> null
+            if (coreEnabled) {
+                val reloadBaseProcess = processName.substringBefore(':')
+                val expectedQueryHookId = when {
+                    systemServer -> "$HOOK_ID-system"
+                    reloadBaseProcess == FRAMEWORK_PACKAGE || reloadBaseProcess == INTENT_RESOLVER_PACKAGE -> "$HOOK_ID-resolver"
+                    else -> null
+                }
+                if (expectedQueryHookId != null) {
+                    check(param.oldHookHandles.any { handle ->
+                        val method = handle.executable as? Method
+                        handle.id == expectedQueryHookId && method != null && isQueryIntentActivitiesMethod(method)
+                    }) { "No compatible query handle; restart required" }
+                }
+                initializePreferences()
+            } else if (handlers.isNotEmpty()) {
+                ensurePreferenceListener()
             }
-            if (expectedQueryHookId != null) {
-                check(param.oldHookHandles.any { handle ->
-                    val method = handle.executable as? Method
-                    handle.id == expectedQueryHookId && method != null && isQueryIntentActivitiesMethod(method)
-                }) { "No compatible query handle; restart required" }
-            }
-            initializePreferences()
+
+            var handlerHooks = 0
             param.oldHookHandles.forEach { handle ->
                 val method = handle.executable as? Method
                 method?.declaringClass?.classLoader?.let(loaders::add)
@@ -186,11 +305,11 @@ class ListCleanerModule : XposedModule() {
                     else -> null
                 }
                 when {
-                    method != null && layer != null && isQueryIntentActivitiesMethod(method) -> {
+                    coreEnabled && method != null && layer != null && isQueryIntentActivitiesMethod(method) -> {
                         handle.replaceHook(queryHooker(layer))
                         installedMethods.add("${method.declaringClass.name}#${method.toGenericString()}@$layer")
                     }
-                    method != null && handle.id == VISIBILITY_HOOK_ID && method.name == "shouldFilterApplication" -> {
+                    coreEnabled && method != null && handle.id == VISIBILITY_HOOK_ID && method.name == "shouldFilterApplication" -> {
                         val adapter = visibilityAdapter(method)
                         if (adapter != null) {
                             handle.replaceHook(systemVisibilityHooker(adapter))
@@ -200,55 +319,77 @@ class ListCleanerModule : XposedModule() {
                             handle.unhook()
                         }
                     }
-                    method != null && handle.id == FINAL_ORDER_HOOK_ID -> {
+                    coreEnabled && method != null && handle.id == FINAL_ORDER_HOOK_ID -> {
                         handle.replaceHook(orderHooker())
                         installedMethods.add("ORDER#${method.toGenericString()}")
                     }
-                    method != null && handle.id == ALPHA_ORDER_HOOK_ID -> {
+                    coreEnabled && method != null && handle.id == ALPHA_ORDER_HOOK_ID -> {
                         handle.replaceHook(alphabeticalOrderHooker())
                         installedMethods.add("ALPHA#${method.toGenericString()}")
                     }
+                    handlers.any { it.replaceHookHandle(handle) } -> handlerHooks++
                     else -> handle.unhook()
                 }
             }
+
             if (!systemServer) runCatching {
                 val application = Class.forName("android.app.ActivityThread")
                     .getDeclaredMethod("currentApplication").invoke(null) as? Context
                 application?.classLoader?.let(loaders::add)
             }.onFailure { record("ORDER_LOADER_UNAVAILABLE error=${it.javaClass.name}") }
-            val baseProcess = processName.substringBefore(':')
-            val expectedLayer = when {
-                systemServer -> Layer.SYSTEM
-                baseProcess == FRAMEWORK_PACKAGE || baseProcess == INTENT_RESOLVER_PACKAGE -> Layer.RESOLVER
-                baseProcess == SYSTEM_SCOPE_PACKAGE -> null
-                else -> null
-            }
-            loaders.forEach {
+
+            if (coreEnabled) {
+                val baseProcess = processName.substringBefore(':')
+                val isLazyResolverHost = processName == "system:ui" || processName == SYSTEM_UI_PACKAGE
+                val hasResolverHooks = installedMethods.any { it.endsWith("@${Layer.RESOLVER}") }
+                val expectedLayer = when {
+                    systemServer -> Layer.SYSTEM
+                    baseProcess == FRAMEWORK_PACKAGE || baseProcess == INTENT_RESOLVER_PACKAGE -> Layer.RESOLVER
+                    isLazyResolverHost && hasResolverHooks -> Layer.RESOLVER
+                    else -> null
+                }
                 when (expectedLayer) {
-                    Layer.SYSTEM -> installSystemServerQueryHooks(it)
-                    Layer.RESOLVER -> installResolverClientHooks(it)
-                    null -> record("HOT_RELOAD_SKIP package=$baseProcess reason=system_scope_pseudo_process")
+                    Layer.SYSTEM -> loaders.forEach { loader ->
+                        DirectShareActiveScanBridge.initialize(loader, ::record)
+                        installSystemServerQueryHooks(loader)
+                    }
+                    Layer.RESOLVER -> loaders.forEach { loader ->
+                        installResolverClientHooks(loader)
+                    }
+                    null -> if (!isLazyResolverHost) {
+                        record("HOT_RELOAD_SKIP package=$baseProcess reason=system_scope_pseudo_process")
+                    }
+                }
+                if (expectedLayer != null) {
+                    check(installedMethods.any { it.endsWith("@$expectedLayer") }) {
+                        "No query hooks after reload; restart required"
+                    }
                 }
             }
-            if (expectedLayer != null) {
-                check(installedMethods.any { it.endsWith("@$expectedLayer") }) {
-                    "No query hooks after reload; restart required"
-                }
-            }
-            record("HOT_RELOAD_READY version=${BuildConfig.VERSION_CODE} hooks=${installedMethods.size}")
-            if (!systemServer && !processName.startsWith(SYSTEM_UI_PACKAGE)) recordOrderingCapability()
+            handlers.forEach { it.onHotReloaded(loaders) }
+            val coreHooks = installedMethods.size
+            record(
+                "HOT_RELOAD_READY version=${BuildConfig.VERSION_CODE} hooks=${coreHooks + handlerHooks} " +
+                    "coreHooks=$coreHooks handlerHooks=$handlerHooks handlers=${handlers.size}"
+            )
+            if (coreEnabled && !systemServer && !processName.startsWith(SYSTEM_UI_PACKAGE)) recordOrderingCapability()
         } catch (failure: Throwable) {
             record("HOT_RELOAD_FAILED version=${BuildConfig.VERSION_CODE} error=${failure.javaClass.name}")
             throw failure
         }
     }
 
-    @Synchronized private fun pollPreferences() {
+    private fun pollPreferences() {
         if (runtimeTransportActive) return
         val now = SystemClock.elapsedRealtime()
         if (now < nextPreferencePoll) return
-        nextPreferencePoll = now + if (listenerRegistered) 10_000 else 2_000
-        refreshRulesSafely("query poll")
+        synchronized(this) {
+            if (runtimeTransportActive) return
+            val lockedNow = SystemClock.elapsedRealtime()
+            if (lockedNow < nextPreferencePoll) return
+            nextPreferencePoll = lockedNow + if (listenerRegistered) 10_000 else 2_000
+            refreshRulesSafely("query poll")
+        }
     }
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
@@ -259,22 +400,21 @@ class ListCleanerModule : XposedModule() {
         // classloader and service lifecycle, independent of shortcut Hook order.
         DirectShareActiveScanBridge.initialize(param.classLoader, ::record)
         installSystemServerQueryHooks(param.classLoader)
+        handlers.forEach { it.onSystemServerStarting(param) }
     }
 
     override fun onPackageReady(param: PackageReadyParam) {
-        record("PACKAGE_READY package=${param.packageName} loader=${param.classLoader.javaClass.name}")
         if (systemServer) {
             if (!listenerRegistered) initializePreferences()
+            handlers.forEach { it.onPackageReady(param) }
             return
         }
-        initializePreferences()
-        if (param.packageName == FRAMEWORK_PACKAGE || param.packageName == INTENT_RESOLVER_PACKAGE) {
+        if (coreEnabled && (param.packageName == FRAMEWORK_PACKAGE || param.packageName == INTENT_RESOLVER_PACKAGE)) {
+            record("PACKAGE_READY package=${param.packageName} loader=${param.classLoader.javaClass.name}")
+            initializePreferences()
             installResolverClientHooks(param.classLoader)
-        } else if (param.packageName == SYSTEM_SCOPE_PACKAGE) {
-            record("PACKAGE_READY_SKIP package=${param.packageName} reason=system_scope_pseudo_process")
-        } else {
-            record("PACKAGE_READY_SKIP package=${param.packageName} reason=third_party_scope_not_required")
         }
+        handlers.forEach { it.onPackageReady(param) }
     }
 
     private fun installSystemServerQueryHooks(classLoader: ClassLoader) {
@@ -507,19 +647,28 @@ class ListCleanerModule : XposedModule() {
     }
 
     private fun installFinalOrderingHooks(loader: ClassLoader) {
-        listOf("com.android.internal.app.ResolverListAdapter", "com.android.internal.app.ChooserListAdapter",
-            "com.android.intentresolver.ResolverListAdapter", "com.android.intentresolver.ChooserListAdapter").forEach { name ->
+        val candidates = listOf(
+            "com.android.internal.app.ResolverListAdapter",
+            "com.android.internal.app.ChooserListAdapter",
+            "com.android.intentresolver.ResolverListAdapter",
+            "com.android.intentresolver.ChooserListAdapter",
+        )
+        var resolvedClasses = 0
+        val missingClasses = mutableListOf<String>()
+        candidates.forEach { name ->
             val clazz = runCatching { Class.forName(name, false, loader) }.getOrElse {
-                record("ORDER_CLASS_UNAVAILABLE class=$name")
+                missingClasses += name
                 return@forEach
             }
+            resolvedClasses++
             runCatching {
-                val methods = clazz.declaredMethods.filter { method ->
-                    method.name == "processSortedList" && method.parameterTypes.size == 2 &&
-                        method.parameterTypes[0] == List::class.java &&
-                        method.parameterTypes[1] == Boolean::class.javaPrimitiveType
+                val methods = clazz.declaredMethods.filter(::isProcessSortedListMethod)
+                if (methods.isEmpty()) {
+                    val inherited = ReflectionAccess.hierarchyMethods(clazz).any(::isProcessSortedListMethod)
+                    if (!inherited) {
+                        record("ORDER_METHOD_UNAVAILABLE class=$name signature=processSortedList_List[_boolean]")
+                    }
                 }
-                if (methods.isEmpty()) record("ORDER_METHOD_UNAVAILABLE class=$name signature=processSortedList_List_boolean")
                 methods.forEach { method ->
                     val key = "ORDER#${method.toGenericString()}"
                     if (installedMethods.add(key)) {
@@ -533,6 +682,9 @@ class ListCleanerModule : XposedModule() {
                     }
                 }
             }.onFailure { record("ORDER_DISCOVERY_FAILED class=$name error=${it.javaClass.name}") }
+        }
+        if (resolvedClasses == 0) {
+            missingClasses.forEach { name -> record("ORDER_CLASS_UNAVAILABLE class=$name") }
         }
         runCatching {
             val method = Class.forName("android.widget.BaseAdapter", false, loader)
@@ -550,6 +702,15 @@ class ListCleanerModule : XposedModule() {
         }.onFailure { record("ORDER_HOOK_FAILED stage=alpha error=${it.javaClass.name}") }
         recordOrderingCapability()
     }
+
+    private fun isProcessSortedListMethod(method: Method): Boolean =
+        method.name == "processSortedList" && (
+            (method.parameterTypes.size == 2 &&
+                method.parameterTypes[0] == List::class.java &&
+                method.parameterTypes[1] == Boolean::class.javaPrimitiveType) ||
+                (method.parameterTypes.size == 1 &&
+                    method.parameterTypes[0] == List::class.java)
+            )
 
     private fun recordOrderingCapability() = record("ORDER_CAPABILITY ranked=${installedMethods.any { it.startsWith("ORDER#") }} alphaBoundary=${installedMethods.any { it.startsWith("ALPHA#") }} hits=${orderingHits.get()}")
 
@@ -749,14 +910,54 @@ class ListCleanerModule : XposedModule() {
         }
     }
 
+    private fun applyDelegatedActivityFilters(
+        result: Any?,
+        discoveryPrepared: ComponentDiscoveryFilterModule.PreparedDiscovery?,
+        entryPrepared: PackageManagerEntryFilterModule.PreparedEntryQuery?,
+    ): Any? {
+        var current = result
+        if (discoveryPrepared != null) {
+            current = runCatching {
+                discoveryFilterHandler?.filterPreparedResult(current, discoveryPrepared) ?: current
+            }.getOrDefault(current)
+        }
+        if (entryPrepared != null) {
+            current = runCatching {
+                pmEntryFilterHandler?.filterPreparedEntry(current, entryPrepared) ?: current
+            }.getOrDefault(current)
+        }
+        return current
+    }
+
     private fun queryHooker(layer: Layer) = XposedInterface.Hooker { chain ->
         val methodId = "$layer:${chain.executable}"
         val circuit = queryFaultCircuits.computeIfAbsent(methodId) { HookFailureCircuit() }
-        if (circuit.isDisabled() || queryInProgress.get() == true) return@Hooker chain.proceed()
-        val callerUid = if (layer == Layer.SYSTEM) Binder.getCallingUid() else -1
+        val isSystem = layer == Layer.SYSTEM
+        val queriedMethod = if (isSystem) chain.executable as? Method else null
+        val binderUid = if (isSystem) Binder.getCallingUid() else -1
+        if (isSystem && queriedMethod != null) {
+            val handled = shortcutSurfaceHandler?.tryHandleObservedDiscovery(queriedMethod, chain, binderUid)
+            if (handled != null && handled !== ShortcutSurfaceModule.UNHANDLED) {
+                return@Hooker handled
+            }
+        }
+        val discoveryPrepared = if (isSystem && queriedMethod != null) {
+            runCatching {
+                discoveryFilterHandler?.prepareDiscoveryFilter(queriedMethod, chain, binderUid)
+            }.getOrNull()
+        } else null
+        val entryPrepared = if (isSystem && queriedMethod != null) {
+            runCatching {
+                pmEntryFilterHandler?.prepareEntryQuery(queriedMethod, chain, binderUid)
+            }.getOrNull()
+        } else null
+        if (circuit.isDisabled() || queryInProgress.get() == true) {
+            return@Hooker applyDelegatedActivityFilters(chain.proceed(), discoveryPrepared, entryPrepared)
+        }
+        val callerUid = binderUid
         queryInProgress.set(true)
         try {
-            if (layer == Layer.SYSTEM) pollPreferences()
+            if (isSystem) pollPreferences()
             val original = if (layer == Layer.RESOLVER) {
                 val intentIndex = chain.args.indexOfFirst { it is Intent }
                 if (intentIndex >= 0) {
@@ -774,26 +975,25 @@ class ListCleanerModule : XposedModule() {
             // Binder identity can belong to a different user than the one queried.
             // Unknown system_server signatures fail open instead of borrowing another
             // Android profile's selection or ordering policy.
-            val queriedMethod = chain.executable as? Method
+            val method = queriedMethod ?: (chain.executable as? Method)
             val userContext = HookCallIdentity.queryUserContext(
-                layerIsSystem = layer == Layer.SYSTEM,
-                methodName = queriedMethod?.name,
-                parameterTypeNames = queriedMethod?.parameterTypes?.map { it.name }.orEmpty(),
+                layerIsSystem = isSystem,
+                methodName = method?.name,
+                parameterTypeNames = method?.parameterTypes?.map { it.name }.orEmpty(),
                 args = chain.args.toList(),
                 binderUid = callerUid,
                 processUid = Process.myUid(),
             )
             val targetUserId = userContext.targetUserId
             if (targetUserId == null) {
-                val method = chain.executable as? Method
                 diagnostic(
                     "FILTER_SKIP layer=$layer reason=unknown_query_user callerUid=$callerUid " +
                         "method=${method?.name} signature=${method?.parameterTypes?.joinToString(",") { it.name }} " +
                         "args=${chain.args.map { if (it is Int || it is Long || it is Boolean) it else it?.javaClass?.simpleName }}"
                 )
-                return@Hooker original
+                return@Hooker applyDelegatedActivityFilters(original, discoveryPrepared, entryPrepared)
             }
-            if (layer == Layer.SYSTEM && targetUserId != 0 &&
+            if (isSystem && targetUserId != 0 &&
                 targetUserId !in policies.otherUsers) {
                 diagnostic(
                     "PROFILE_POLICY_MISSING userId=$targetUserId callerUid=$callerUid " +
@@ -816,7 +1016,7 @@ class ListCleanerModule : XposedModule() {
             }
             activeQueryUserContext.set(userContext)
             activeQuerySnapshot.set(userPolicy)
-            try {
+            val filtered = try {
                 processQuery(chain, original, layer, callerUid).also { circuit.recordSuccess() }
             } catch (failure: Throwable) {
                 if (circuit.recordFailure()) {
@@ -825,6 +1025,7 @@ class ListCleanerModule : XposedModule() {
                 diagnostic("FILTER_FAILED layer=$layer error=${failure.javaClass.name}; keeping original")
                 original
             }
+            applyDelegatedActivityFilters(filtered, discoveryPrepared, entryPrepared)
         } finally {
             activeQuerySnapshot.remove()
             activeQueryUserContext.remove()
@@ -935,9 +1136,12 @@ class ListCleanerModule : XposedModule() {
                 if (!applied) return original
                 runtimeTransportActive = true
                 appliedRuntimeRevision = completed.revision
+                val updatedUserId = activeQueryUserContext.get()?.targetUserId ?: 0
+                val updatedPrimary = policies.primary
+                activeQuerySnapshot.set(snapshotForUser(updatedUserId))
                 record(
                     "CONFIG_PUSH_APPLIED uid=$callerUid transfer=${completed.id} revision=${completed.revision} " +
-                        "digest=${completed.digest} rules=${snapshot.configured.size}"
+                        "digest=${completed.digest} rules=${updatedPrimary.configured.size}"
                 )
             }
             null -> Unit
@@ -947,7 +1151,7 @@ class ListCleanerModule : XposedModule() {
             }
         }
 
-        val applied = snapshot
+        val applied = policies.primary
         val digestMatches = expectedDigest == null || applied.digest == expectedDigest
         if (
             ManagerIdentity.matches(callerUid, applied.managerAppId) &&
@@ -1426,10 +1630,7 @@ class ListCleanerModule : XposedModule() {
 
     @Synchronized private fun initializePreferences() {
         if (listenerRegistered) return
-        runCatching {
-            preferences.registerOnSharedPreferenceChangeListener(preferenceListener)
-            listenerRegistered = true
-        }.onFailure { Log.e(TAG, "Preference listener registration failed", it) }
+        ensurePreferenceListener()
         refreshRulesSafely("init")
     }
 
@@ -1719,6 +1920,23 @@ class ListCleanerModule : XposedModule() {
         const val COMPONENT_DISCOVERY_PROTOCOL = 2
         const val VISIBILITY_HOOK_ID = "ic-system-package-visibility"
         const val MANAGER_PACKAGE = "com.yagay.ListCleaner"
+        const val NFC_PACKAGE = "com.android.nfc"
+        val CHOOSER_HOST_PROCESSES = setOf(
+            FRAMEWORK_PACKAGE, INTENT_RESOLVER_PACKAGE,
+            "com.oplus.resolver", "com.coloros.resolver",
+        )
+        val DOCUMENTS_UI_PACKAGES = setOf(
+            "com.android.documentsui", "com.google.android.documentsui",
+        )
+        val LAUNCHER_PACKAGES = setOf(
+            "com.android.launcher", "com.android.launcher3",
+            "com.google.android.apps.nexuslauncher",
+            "com.miui.home", "com.sec.android.app.launcher",
+        )
+        fun looksLikeRoleController(packageName: String): Boolean {
+            val value = packageName.lowercase()
+            return "permissioncontroller" in value || "rolecontroller" in value || "role.controller" in value
+        }
         val SYSTEM_VISIBILITY_CLASSES = listOf(
             "com.android.server.pm.AppsFilterImpl",
             "com.android.server.pm.AppsFilter"

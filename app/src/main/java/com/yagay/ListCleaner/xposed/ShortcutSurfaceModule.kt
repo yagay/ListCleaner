@@ -28,23 +28,17 @@ import com.yagay.ListCleaner.domain.SyntheticEntryKeys
 import com.yagay.ListCleaner.domain.directShareFilteredIndices
 import com.yagay.ListCleaner.domain.prioritizeApps
 import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 
 /** Observes launcher ShortcutInfo/Direct Share in system_server and filters only launcher-facing queries. */
-class ShortcutSurfaceModule : XposedModule() {
+internal class ShortcutSurfaceModule(host: XposedHandlerHost) : XposedHandler(host) {
     @Volatile private var processName = ""
     private val installedMethods = ConcurrentHashMap.newKeySet<String>()
     private val listResults = SafeListResultExtractor(::record)
-    private val observationWorker = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "LC-DirectShareObservation").apply { isDaemon = true }
-    }
     private val observationWriter by lazy(LazyThreadSafetyMode.PUBLICATION) {
         RemoteObservedEntryPersistence(preferences, ::record)
     }
@@ -60,22 +54,47 @@ class ShortcutSurfaceModule : XposedModule() {
             kinds = SHORTCUT_KINDS,
             includePriorities = true,
             record = ::record,
+            registerListener = host::registerPreferenceListener,
         )
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
-        record("MODULE_LOADED")
     }
-
-    override fun onHotReloading(param: HotReloadingParam): Boolean = false
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
         processName = "system"
         policyProvider.start()
         installShortcutHooks(param.classLoader)
         installShareTargetHooks(param.classLoader)
-        installObservedDiscoveryHooks(param.classLoader)
+    }
+
+    override fun onHotReloading() {
+        policyProvider.stop()
+        observationWriter.shutdown()
+        runtimeCapture.shutdown()
+    }
+
+    override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
+        val method = handle.executable as? Method ?: return false
+        val hooker = when (handle.id) {
+            SHORTCUT_HOOK_ID -> shortcutHooker(method)
+            DIRECT_HOOK_ID -> directShareHooker()
+            // Observed discovery is now dispatched from ListCleanerModule's single query hook.
+            else -> return false
+        }
+        handle.replaceHook(hooker)
+        installedMethods.add("${handle.id}#${method.toGenericString()}")
+        return true
+    }
+
+    override fun onHotReloaded(classLoaders: Set<ClassLoader>) {
+        processName = "system"
+        policyProvider.start()
+        classLoaders.forEach { loader ->
+            installShortcutHooks(loader)
+            installShareTargetHooks(loader)
+        }
     }
 
     private fun installShortcutHooks(classLoader: ClassLoader) {
@@ -84,7 +103,12 @@ class ShortcutSurfaceModule : XposedModule() {
             val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrNull()
                 ?: return@forEach
             val methods = ReflectionAccess.hierarchyMethods(clazz)
-                .filter { it.name == "getShortcuts" && List::class.java.isAssignableFrom(it.returnType) }
+                .filter {
+                    !Modifier.isAbstract(it.modifiers) &&
+                        !it.declaringClass.isInterface &&
+                        it.name == "getShortcuts" &&
+                        List::class.java.isAssignableFrom(it.returnType)
+                }
                 .distinctBy(Method::toGenericString)
                 .toList()
             discovered += methods.size
@@ -155,7 +179,9 @@ class ShortcutSurfaceModule : XposedModule() {
             val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrNull() ?: return@forEach
             ReflectionAccess.hierarchyMethods(clazz)
                 .filter { method ->
-                    method.name == "getShareTargets" &&
+                    !Modifier.isAbstract(method.modifiers) &&
+                        !method.declaringClass.isInterface &&
+                        method.name == "getShareTargets" &&
                         (List::class.java.isAssignableFrom(method.returnType) || method.returnType.name.endsWith("ParceledListSlice"))
                 }
                 .distinctBy(Method::toGenericString)
@@ -209,7 +235,7 @@ class ShortcutSurfaceModule : XposedModule() {
                     directShareFamilies = setOf(matchedFamily.name),
                 ).validatedOrNull()
             }
-            if (captured.isNotEmpty()) observationWorker.execute {
+            if (captured.isNotEmpty()) SharedBackgroundExecutor.execute {
                 observationWriter.merge(captured)
             }
         }
@@ -283,37 +309,27 @@ class ShortcutSurfaceModule : XposedModule() {
             packageName == OPLUS_RESOLVER_PACKAGE ||
             packageName == COLOROS_RESOLVER_PACKAGE
 
-    private fun installObservedDiscoveryHooks(classLoader: ClassLoader) {
-        PMS_CLASSES.forEach { className ->
-            val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrNull() ?: return@forEach
-            ReflectionAccess.hierarchyMethods(clazz)
-                .filter { method ->
-                    method.name in setOf("queryIntentActivities", "queryIntentActivitiesAsUser", "queryIntentActivitiesInternal") &&
-                        method.parameterTypes.any { Intent::class.java.isAssignableFrom(it) } &&
-                        (List::class.java.isAssignableFrom(method.returnType) || method.returnType.name.endsWith("ParceledListSlice"))
-                }
-                .distinctBy(Method::toGenericString)
-                .forEach { method -> install(method, DISCOVERY_HOOK_ID, observedDiscoveryHooker(method)) }
-        }
-    }
-
-    private fun observedDiscoveryHooker(method: Method) = XposedInterface.Hooker { chain ->
-        val intent = chain.args.firstOrNull { it is Intent } as? Intent ?: return@Hooker chain.proceed()
+    internal fun tryHandleObservedDiscovery(
+        method: Method,
+        chain: XposedInterface.Chain,
+        binderUid: Int,
+    ): Any? {
+        val intent = chain.args.firstOrNull { it is Intent } as? Intent ?: return UNHANDLED
         val effective = intent.selector ?: intent
         if (effective.action != ObservedEntryProtocol.ACTION || effective.`package` != ObservedEntryProtocol.PACKAGE) {
-            return@Hooker chain.proceed()
+            return UNHANDLED
         }
         val callerUid = HookCallIdentity.packageManagerCallerUid(
             methodName = method.name,
             parameterTypeNames = method.parameterTypes.map { it.name },
             args = chain.args,
-            binderUid = Binder.getCallingUid(),
+            binderUid = binderUid,
         )
         val policy = policyProvider.snapshot(com.yagay.ListCleaner.domain.AndroidUid.userId(callerUid))
-        if (!ManagerIdentity.matches(callerUid, policy.managerAppId)) return@Hooker chain.proceed()
+        if (!ManagerIdentity.matches(callerUid, policy.managerAppId)) return UNHANDLED
 
         val original = chain.proceed()
-        val result = listResults.extract(original) ?: return@Hooker original
+        val result = listResults.extract(original) ?: return original
         val synthetic = RuntimeObservedEntryStore.snapshot(com.yagay.ListCleaner.domain.AndroidUid.userId(callerUid)).map { entry ->
             ResolveInfo().apply {
                 nonLocalizedLabel = entry.label.ifBlank { entry.kind.name }
@@ -331,7 +347,7 @@ class ShortcutSurfaceModule : XposedModule() {
             }
         }
         recordDiagnostic("DISCOVERY_RESULT count=${synthetic.size}")
-        result.rebuild(synthetic)
+        return result.rebuild(synthetic)
     }
 
     private fun install(method: Method, id: String, hooker: XposedInterface.Hooker) {
@@ -368,11 +384,11 @@ class ShortcutSurfaceModule : XposedModule() {
         runCatching { log(Log.INFO, TAG, line) }
     }
 
-    private companion object {
+    companion object {
         const val TAG = "ListCleaner.ShortcutSurface"
         const val SHORTCUT_HOOK_ID = "lc-shortcut-items"
         const val DIRECT_HOOK_ID = "lc-direct-observer"
-        const val DISCOVERY_HOOK_ID = "lc-observed-discovery"
+        val UNHANDLED = Any()
         const val SHORTCUT_LOCAL_SERVICE = "com.android.server.pm.ShortcutService\$LocalService"
         const val INTENT_RESOLVER_PACKAGE = "com.android.intentresolver"
         const val FRAMEWORK_PACKAGE = "android"
@@ -388,13 +404,6 @@ class ShortcutSurfaceModule : XposedModule() {
         val SHORTCUT_SERVICE_CLASSES = listOf(
             "com.android.server.pm.ShortcutService\$LocalService",
             "com.android.server.pm.ShortcutService",
-        )
-        val PMS_CLASSES = listOf(
-            "com.android.server.pm.PackageManagerService\$IPackageManagerImpl",
-            "com.android.server.pm.IPackageManagerImpl",
-            "com.android.server.pm.PackageManagerService",
-            "com.android.server.pm.ComputerEngine",
-            "com.android.server.pm.ComputerLocked",
         )
     }
 }
