@@ -102,7 +102,7 @@ internal class ShortcutSurfaceModule(host: XposedHandlerHost) : XposedHandler(ho
         SHORTCUT_SERVICE_CLASSES.forEach { className ->
             val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrNull()
                 ?: return@forEach
-            val methods = ReflectionAccess.hierarchyMethods(clazz)
+            val methods = HookDiscoveryEngine.methods(clazz)
                 .filter {
                     !Modifier.isAbstract(it.modifiers) &&
                         !it.declaringClass.isInterface &&
@@ -131,7 +131,7 @@ internal class ShortcutSurfaceModule(host: XposedHandlerHost) : XposedHandler(ho
             return@Hooker original
         }
         if (call.queryFlags != null && call.queryFlags and SHORTCUT_MATCH_MASK == 0) {
-            recordDiagnostic("SHORTCUT_QUERY_SKIP reason=flags caller=${call.callingPackage} flags=${call.queryFlags}")
+            diagnosticLogger.debug { "SHORTCUT_QUERY_SKIP reason=flags caller=${call.callingPackage} flags=${call.queryFlags}" }
             return@Hooker original
         }
 
@@ -144,7 +144,7 @@ internal class ShortcutSurfaceModule(host: XposedHandlerHost) : XposedHandler(ho
         val selected = policy.selected(IntentKind.SHORTCUT_ITEM)
         val priorities = policy.priorities(IntentKind.SHORTCUT_ITEM)
         if (selected.isEmpty() && priorities.isEmpty()) {
-            recordDiagnostic("SHORTCUT_QUERY caller=${call.callingPackage} user=$userId candidates=${values.size} selected=0 mode=${policy.modeFor(IntentKind.SHORTCUT_ITEM)}")
+            diagnosticLogger.debug { "SHORTCUT_QUERY caller=${call.callingPackage} user=$userId candidates=${values.size} selected=0 mode=${policy.modeFor(IntentKind.SHORTCUT_ITEM)}" }
             return@Hooker original
         }
 
@@ -158,18 +158,16 @@ internal class ShortcutSurfaceModule(host: XposedHandlerHost) : XposedHandler(ho
             { (it as? ShortcutInfo)?.`package` ?: "" },
             { ReflectionAccess.userId((it as? ShortcutInfo)?.userHandle) ?: userId },
         )
-        recordDiagnostic("SHORTCUT_POLICY caller=${call.callingPackage} user=$userId mode=${policy.modeFor(IntentKind.SHORTCUT_ITEM)} " +
+        diagnosticLogger.debug { "SHORTCUT_POLICY caller=${call.callingPackage} user=$userId mode=${policy.modeFor(IntentKind.SHORTCUT_ITEM)} " +
             "candidates=${values.size} parsed=${values.count { it is ShortcutInfo }} " +
             "selected=${selected.size} matched=${values.count { item -> (item as? ShortcutInfo)?.let { shortcutRule(it, it.activity)?.id in selected } == true }} " +
-            "removed=${values.size - filtered.size} ordered=${ordered != values}")
+            "removed=${values.size - filtered.size} ordered=${ordered != values}" }
         if (ordered == values) {
             original
         } else {
-            recordDiagnostic(
-                "SHORTCUT_FILTER callerUid=${call.callerUid} callerPackage=${call.callingPackage} " +
+            diagnosticLogger.debug { "SHORTCUT_FILTER callerUid=${call.callerUid} callerPackage=${call.callingPackage} " +
                     "before=${values.size} after=${ordered.size} removed=${values.size - filtered.size} " +
-                    "selected=${selected.size} priorities=${priorities.size} emptyAllowed=${ordered.isEmpty()}"
-            )
+                    "selected=${selected.size} priorities=${priorities.size} emptyAllowed=${ordered.isEmpty()}" }
             ordered
         }
     }
@@ -177,7 +175,7 @@ internal class ShortcutSurfaceModule(host: XposedHandlerHost) : XposedHandler(ho
     private fun installShareTargetHooks(classLoader: ClassLoader) {
         SHORTCUT_SERVICE_CLASSES.forEach { className ->
             val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrNull() ?: return@forEach
-            ReflectionAccess.hierarchyMethods(clazz)
+            HookDiscoveryEngine.methods(clazz)
                 .filter { method ->
                     !Modifier.isAbstract(method.modifiers) &&
                         !method.declaringClass.isInterface &&
@@ -235,9 +233,7 @@ internal class ShortcutSurfaceModule(host: XposedHandlerHost) : XposedHandler(ho
                     directShareFamilies = setOf(matchedFamily.name),
                 ).validatedOrNull()
             }
-            if (captured.isNotEmpty()) SharedBackgroundExecutor.execute {
-                observationWriter.merge(captured)
-            }
+            if (captured.isNotEmpty()) observationWriter.merge(captured)
         }
         val selected = policy.selected(IntentKind.DIRECT_SHARE)
         val priorities = policy.priorities(IntentKind.DIRECT_SHARE)
@@ -270,11 +266,9 @@ internal class ShortcutSurfaceModule(host: XposedHandlerHost) : XposedHandler(ho
             original
         } else {
             val replacement = indices.map { values[it] }
-            recordDiagnostic(
-                "DIRECT_FILTER callerUid=$callerUid callerPackage=$callingPackage before=${values.size} " +
+            diagnosticLogger.debug { "DIRECT_FILTER callerUid=$callerUid callerPackage=$callingPackage before=${values.size} " +
                     "after=${replacement.size} parsed=${ruleIds.count { it != null }} " +
-                    "selected=${selected.size} priorities=${priorities.size}"
-            )
+                    "selected=${selected.size} priorities=${priorities.size}" }
             result.rebuild(replacement)
         }
     }
@@ -346,7 +340,7 @@ internal class ShortcutSurfaceModule(host: XposedHandlerHost) : XposedHandler(ho
                 }
             }
         }
-        recordDiagnostic("DISCOVERY_RESULT count=${synthetic.size}")
+        diagnosticLogger.debug { "DISCOVERY_RESULT count=${synthetic.size}" }
         return result.rebuild(synthetic)
     }
 
@@ -370,13 +364,7 @@ internal class ShortcutSurfaceModule(host: XposedHandlerHost) : XposedHandler(ho
         }
     }
 
-    private val diagnosticLimiter = HookDiagnosticRateLimiter()
-
-    private fun recordDiagnostic(message: String) {
-        if (!RuntimeDiagnosticState.enabled) return
-        if (!diagnosticLimiter.allow(message)) return
-        record(message)
-    }
+    private val diagnosticLogger = HookLogger(::record)
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"

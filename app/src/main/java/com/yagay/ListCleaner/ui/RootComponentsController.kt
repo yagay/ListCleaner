@@ -118,6 +118,16 @@ internal class RootComponentsController(
      * lazily scan on the first component editor visit, then reuse results for ten minutes.
      * Failed attempts have a short retry cooldown; the explicit refresh action bypasses both.
      */
+    /** A changed remote package inventory invalidates only that user's Root scan. */
+    fun invalidateProfilePackages(userId: Int) {
+        if (userId != targetUserId) return
+        lastFullScanElapsed = -1L
+        lastAutoScanAttemptElapsed = -1L
+        lastScannedPackageRevision = -1L
+    }
+
+    val profileScanDiagnostics: String get() = profileCatalog.lastReport
+
     fun refreshIfStale() {
         val now = SystemClock.elapsedRealtime()
         if (!ComponentScanRefreshPolicy.shouldRefresh(
@@ -145,10 +155,15 @@ internal class RootComponentsController(
             try {
                 val packageRevisionBefore = packageChangeRevision()
                 val protocolBefore = app.runtime.value.componentDiscoveryProtocol
-                mutableScan.value = withContext(Dispatchers.IO) {
+                val previous = mutableScan.value
+                val scanned = withContext(Dispatchers.IO) {
                     if (targetUserId == app.spaces.currentUserId) catalog.scan()
                     else profileCatalog.scan(targetUserId)
                 }.copy(scannedUserId = targetUserId)
+                mutableScan.value = if (scanned.items.isEmpty() && scanned.warning.isNotBlank() &&
+                    previous.scannedUserId == targetUserId && previous.items.isNotEmpty()) {
+                    previous.copy(warning = scanned.warning, scanDetails = scanned.scanDetails)
+                } else scanned
                 try {
                     withContext(Dispatchers.IO) {
                         persistentComponents.syncRemote()

@@ -5,7 +5,8 @@ import com.yagay.ListCleaner.domain.IntentKind
 
 /** Small manager-local request marker. Never reads or writes user file contents. */
 internal class PickerProbeSessionStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(
         "system_picker_probe_session", Context.MODE_PRIVATE
     )
 
@@ -21,6 +22,7 @@ internal class PickerProbeSessionStore(context: Context) {
     }
 
     fun begin(session: PickerProbeSession) {
+        com.yagay.ListCleaner.runtime.ManagerCaptureInbox.holdForPreview(appContext)
         prefs.edit().putString(KEY_KIND, session.kind.name)
             .putString(KEY_SCENARIO, session.scenario.name)
             .putInt(KEY_USER, session.userId)

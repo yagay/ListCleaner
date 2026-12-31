@@ -40,6 +40,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import com.yagay.ListCleaner.domain.ModuleConfig
 import com.yagay.ListCleaner.domain.FilterPolicy
+import com.yagay.ListCleaner.domain.ManagerTextQueryPolicy
 import com.yagay.ListCleaner.domain.intentKind
 import com.yagay.ListCleaner.domain.ManagerIdentity
 import com.yagay.ListCleaner.domain.VisibilityLayout
@@ -418,34 +419,11 @@ class ListCleanerModule : XposedModule() {
     }
 
     private fun installSystemServerQueryHooks(classLoader: ClassLoader) {
-        var installed = 0
-        var resolvedClasses = 0
-        val missingClasses = mutableListOf<Pair<String, String>>()
-        SYSTEM_QUERY_CLASSES.forEach { className ->
-            val clazz = runCatching { Class.forName(className, false, classLoader) }.getOrElse {
-                missingClasses += className to it.javaClass.name
-                return@forEach
-            }
-            resolvedClasses++
-            runCatching {
-                generateSequence(clazz as Class<*>?) { it.superclass }
-                    .flatMap { it.declaredMethods.asSequence() }
-                    .filter(::isQueryIntentActivitiesMethod)
-                    .distinctBy(Method::toGenericString)
-                    .toList()
-            }.getOrElse {
-                record("METHOD_DISCOVERY_FAILED class=$className error=${it.javaClass.name}")
-                emptyList()
-            }.forEach { method ->
-                if (installHook(method, Layer.SYSTEM)) installed++
-            }
-        }
-        if (resolvedClasses == 0) {
-            missingClasses.forEach { (className, errorName) ->
-                record("CLASS_UNAVAILABLE class=$className error=$errorName")
-            }
-        }
-        record("SYSTEM_HOOKS new=$installed total=${installedMethods.size}")
+        val result = HookDiscoveryEngine.install(classLoader, SYSTEM_QUERY_CLASSES.asIterable(),
+            ::isQueryIntentActivitiesMethod) { method -> installHook(method, Layer.SYSTEM) }
+        val active = installedMethods.count { it.endsWith("@SYSTEM") }
+        if (active == 0) record("SYSTEM_HOOKS_UNAVAILABLE resolved=${result.resolvedClasses} candidates=${result.candidates} missing=${result.missing} failures=${result.failed}")
+        record("SYSTEM_HOOKS new=${result.installed} total=${installedMethods.size}")
         installSystemVisibilityHooks(classLoader)
     }
 
@@ -895,6 +873,7 @@ class ListCleanerModule : XposedModule() {
     }
 
     private fun installHook(method: Method, layer: Layer): Boolean {
+        if (!HookDiscoveryEngine.hookable(method)) return false
         val key = "${method.declaringClass.name}#${method.toGenericString()}@$layer"
         if (!installedMethods.add(key)) return false
         return runCatching {
@@ -1006,7 +985,7 @@ class ListCleanerModule : XposedModule() {
             }
             if (requestedAction == Intent.ACTION_PROCESS_TEXT) {
                 diagnostic(
-                    "PROCESS_TEXT_PROFILE layer=$layer targetUser=$targetUserId callerUid=$callerUid " +
+                    "PROCESS_TEXT_PROFILE kind=PROCESS_TEXT layer=$layer targetUser=$targetUserId callerUid=$callerUid " +
                         "processUser=${userContext.processUserId} source=${userContext.source} " +
                         "callerUser=${if (callerUid >= 0) com.yagay.ListCleaner.domain.AndroidUid.userId(callerUid) else -1} " +
                         "configured=${targetUserId == 0 || targetUserId in policies.otherUsers} " +
@@ -1353,11 +1332,18 @@ class ListCleanerModule : XposedModule() {
         val managerCaller = ManagerIdentity.matches(callerUid, moduleAppId)
         val managerPreview = layer == Layer.SYSTEM && managerCaller &&
             outerIntent?.getBooleanExtra(RuntimeProtocol.EXTRA_MANAGER_PREVIEW_QUERY, false) == true
-        if (managerCaller && !managerPreview) {
+        val managerCatalog = layer == Layer.SYSTEM && managerCaller &&
+            outerIntent?.getBooleanExtra(RuntimeProtocol.EXTRA_MANAGER_CATALOG_QUERY, false) == true
+        val isTextAction = outerIntent?.let { (it.selector ?: it).action } == Intent.ACTION_PROCESS_TEXT
+        if (ManagerTextQueryPolicy.bypassManager(
+                managerCaller, managerPreview, managerCatalog, isTextAction)) {
             if (tracedActions.add("manager_bypass")) {
                 record("MANAGER_QUERY_BYPASS uid=$callerUid")
             }
             return original
+        }
+        if (managerCaller && isTextAction) {
+            diagnostic("MANAGER_TEXT_ACTION_MODE callerUid=$callerUid preview=$managerPreview catalog=$managerCatalog")
         }
         if (managerPreview) diagnostic("MANAGER_PREVIEW_QUERY uid=$callerUid requested=true")
 
@@ -1440,7 +1426,7 @@ class ListCleanerModule : XposedModule() {
                 if (scopedTextQuery) {
                     val filtered = transform(kind, extracted.values, layer, callerUid,
                         resolvedType, openUri?.scheme, openPath, data?.host)
-                    diagnostic("PROFILE_TEXT_SYSTEM_QUERY userId=$callerUser " +
+                    diagnostic("PROFILE_TEXT_SYSTEM_QUERY kind=PROCESS_TEXT userId=$callerUser " +
                         "before=${extracted.values.size} after=${filtered?.size ?: extracted.values.size}")
                     return if (filtered == null) original else extracted.rebuild(filtered)
                 }
@@ -1600,6 +1586,9 @@ class ListCleanerModule : XposedModule() {
             return null
         }
         diagnostic("$layer $kind preset=$preset: ${values.size} -> ${titled.size}")
+        if (kind == IntentKind.PROCESS_TEXT) {
+            diagnostic("TEXT_MENU_FILTERED kind=PROCESS_TEXT layer=$layer userId=${activeQueryUserContext.get()?.targetUserId} callerUid=$callerUid before=${values.size} after=${titled.size} rules=${current.configured.count { it.startsWith("PROCESS_TEXT|") }}")
+        }
         return titled
     }
 

@@ -59,8 +59,22 @@ class MainActivity : ComponentActivity() {
         super.attachBaseContext(com.yagay.common.sdk.plugin.YPluginRuntime.wrap(base))
     }
 
+    override fun onStart() {
+        super.onStart()
+        com.yagay.ListCleaner.runtime.ManagerCaptureInbox.start(this)
+        com.yagay.ListCleaner.runtime.NotificationCleanupController.startForegroundSession(this)
+    }
+
+    override fun onStop() {
+        com.yagay.ListCleaner.runtime.ManagerCaptureInbox.stop()
+        com.yagay.ListCleaner.runtime.NotificationCleanupController.stopForegroundSession()
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Log.i("ListCleaner.MainActivity", "MANAGER_ACTIVITY_CREATED action=${intent?.action} flags=${intent?.flags}")
+        (application as com.yagay.ListCleaner.ListCleanerApp).ensureManagerInitialized()
         val savedMode = UiAppearanceStore.readColorMode(this)
         val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
@@ -235,6 +249,7 @@ class MainActivity : ComponentActivity() {
         }
         LifecycleResumeEffect(vm) {
             vm.refreshModuleStatus()
+            vm.refreshSpaces()
             onPauseOrDispose { }
         }
 
@@ -294,6 +309,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val onRefresh: () -> Unit = {
+            vm.refreshSpaces()
             when (state.destination) {
                 Destination.RULES -> {
                     if (managedEntrySurface != null && listsRefresh.available) listsRefresh.refresh()

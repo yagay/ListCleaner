@@ -128,6 +128,7 @@ internal object SystemEffectPreview {
         scenario: SystemProbeScenario = defaultProbeScenario(kind),
         request: SystemProbeRequest? = null,
     ) {
+        com.yagay.ListCleaner.runtime.ManagerCaptureInbox.holdForPreview(context)
         if (!checkUser(context, selectedUserId)) return
         val route = systemPreviewRoute(kind)
         if (route == SystemPreviewRoute.UNAVAILABLE ||
@@ -193,6 +194,7 @@ internal object SystemEffectPreview {
         context: Context, kind: IntentKind, selectedUserId: Int,
         request: SystemProbeRequest? = null,
     ) {
+        com.yagay.ListCleaner.runtime.ManagerCaptureInbox.holdForPreview(context)
         if (AospProviderSettingsRoute.isProvider(kind)) {
             launchProviderSettings(context, kind, selectedUserId)
             return

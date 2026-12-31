@@ -21,6 +21,7 @@ import com.yagay.ListCleaner.domain.listCleanerAppType
 import com.yagay.ListCleaner.domain.CustomOpenDefinition
 import com.yagay.ListCleaner.domain.intentKind
 import com.yagay.ListCleaner.domain.FilterPolicy
+import com.yagay.ListCleaner.domain.RuntimeProtocol
 import com.yagay.ListCleaner.domain.normalizeBrowserHost
 import com.yagay.ListCleaner.domain.webTargetKind
 import kotlinx.coroutines.Dispatchers
@@ -172,6 +173,9 @@ class IntentCatalog(private val context: Context) {
         manualProactive: Boolean = false,
     ): List<ComponentCandidate> = withContext(Dispatchers.IO) {
         val profile = if (userId == android.os.Process.myUid() / 100000) null else ProfilePackageQuery(context, userId)
+        if (profile != null && ProfileUserAvailability.check(userId) == ProfileUnlockState.LOCKED) {
+            error("Profile user=$userId is locked or not running; keeping previous verified scan")
+        }
         val normalizedBrowserHosts = browserHosts.mapNotNull(::normalizeBrowserHost).toSortedSet()
         val discoveryFingerprint = browserDiscovery.declaredHandlersByHost.entries
             .sortedBy { it.key }
@@ -371,12 +375,18 @@ class IntentCatalog(private val context: Context) {
         if (launcherShortcuts.isNotEmpty()) found += launcherShortcuts
         report.appendLine("launcherShortcutHost userId=$userId current=${launcherShortcuts.size}")
         val result = com.yagay.ListCleaner.domain.unifyDocumentsUiCandidates(merge(found))
+        // Count actual APK/component failures before writing the top-level summary.
+        val profileFailures = profile?.failureCount ?: 0
+        failures += profileFailures
         report.insert(0, "scanTiming userId=$userId specialMs=$specialMillis batchMs=$batchMillis " +
             "intentQueriesMs=$intentQueryMillis shortcutsMs=${(System.nanoTime() - shortcutStartNanos) / 1_000_000} " +
             "totalMs=${(System.nanoTime() - scanStartedNanos) / 1_000_000}\n")
         report.insert(0, "scanSummary userId=$userId specialFailures=${specialFailures.size} " +
             "intentProbeFailures=$intentProbeFailures shortcutFailures=$shortcutFailures " +
             "unavailableSources=${specialUnavailable.size} totalFailures=$failures\n")
+        // Unavailable APIs are a capability limit, not evidence that every supported
+        // resolver query failed. Record both independently and keep valid scan results.
+        profile?.let { report.appendLine("profileQueryMetrics ${it.diagnosticSummary()}") }
         report.appendLine("finishedAt=${Instant.now()} unique=${result.size} failures=$failures")
         lastReport = report.toString()
         scanWarning = when {
@@ -400,7 +410,8 @@ class IntentCatalog(private val context: Context) {
         cachedDefinitionFingerprint = fingerprint
         // An incomplete scan must be retried; caching a partial scan as complete
         // can turn a transient Shell/PackageManager failure into a persistent zero.
-        invalidated = failures > 0 || specialUnavailable.isNotEmpty()
+        // Unsupported profile providers must not permanently poison the cache.
+        invalidated = failures > 0
         result
     }
 
@@ -431,8 +442,15 @@ class IntentCatalog(private val context: Context) {
         val intentKind = probe.intent.intentKind() ?: return QueryResult(emptyList(), 0)
         val flags = queryFlags(intentKind, discovery)
         check(flags and (PackageManager.MATCH_DISABLED_COMPONENTS or PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS) == 0)
-        val raw = profile?.query(probe.intent, flags)
-            ?: context.packageManager.queryIntentActivities(probe.intent, flags)
+        // The manager's inventory is not a runtime preview. An explicit marker keeps
+        // PROCESS_TEXT candidates discoverable while its actual ActionMode menu is filtered.
+        val catalogIntent = if (profile == null && intentKind == IntentKind.PROCESS_TEXT) {
+            Intent(probe.intent).apply {
+                putExtra(RuntimeProtocol.EXTRA_MANAGER_CATALOG_QUERY, true)
+            }
+        } else probe.intent
+        val raw = profile?.query(catalogIntent, flags)
+            ?: context.packageManager.queryIntentActivities(catalogIntent, flags)
         val candidates = raw.mapNotNull { info ->
             val activity = info.activityInfo ?: return@mapNotNull null
             // Shell reconstructs ResolveInfo without resolved IntentFilter metadata.

@@ -216,7 +216,7 @@ internal class PackageManagerEntryFilterModule(
             method.name, method.parameterTypes.map { parameter -> parameter.name }, chain.args,
         ) ?: run {
             // Do not apply user 0 filters to a cross-profile query with unknown user.
-            recordDiagnostic("QUERY_SKIP kind=${spec.kind} reason=unknown_target_user callerUid=$callerUid")
+            diagnosticLogger.debug { "QUERY_SKIP kind=${spec.kind} reason=unknown_target_user callerUid=$callerUid" }
             return null
         }
         val policy = policyProvider.snapshot(targetUserId)
@@ -240,19 +240,16 @@ internal class PackageManagerEntryFilterModule(
         val packageManagerIsAuthority = spec.kind.entryAuthority() == EntryAuthority.PACKAGE_MANAGER
         val mayFilterPrivilegedUi = privilegedConfigurationUi && packageManagerIsAuthority
         if (!ordinaryCaller && !mayFilterPrivilegedUi) {
-            recordDiagnostic(
-                "SYSTEM_CALLER_BYPASS kind=${spec.kind} authority=${spec.kind.entryAuthority()} " +
+            diagnosticLogger.debug { "SYSTEM_CALLER_BYPASS kind=${spec.kind} authority=${spec.kind.entryAuthority()} " +
                     "action=${(intent.selector ?: intent).action} callerUid=$callerUid binderUid=$binderUid " +
                     "callerPid=$binderPid callerProcess=${callerProcess ?: "unknown"}"
-            )
+            }
             return null
         }
 
-        recordDiagnostic(
-            "QUERY kind=${spec.kind} action=${(intent.selector ?: intent).action} callerUid=$callerUid " +
+        diagnosticLogger.debug { "QUERY kind=${spec.kind} action=${(intent.selector ?: intent).action} callerUid=$callerUid " +
                 "callerPid=$binderPid callerProcess=${callerProcess ?: "unknown"} " +
-                "match=${if (spec.matchByPackage) "package" else "component"} selected=${selected.size}"
-        )
+                "match=${if (spec.matchByPackage) "package" else "component"} selected=${selected.size}" }
         return PreparedEntryQuery(
             intent = intent,
             spec = spec,
@@ -323,11 +320,9 @@ internal class PackageManagerEntryFilterModule(
             ).orEmpty(),
         )
         if (removed == 0 && ordered == result.values) return original
-        recordDiagnostic(
-            "RESULT kind=${spec.kind} callerUid=${prepared.callerUid} before=${result.values.size} " +
+        diagnosticLogger.debug { "RESULT kind=${spec.kind} callerUid=${prepared.callerUid} before=${result.values.size} " +
                 "after=${ordered.size} removed=$removed priorities=${priorities.size} " +
-                "emptyAllowed=${ordered.isEmpty()}"
-        )
+                "emptyAllowed=${ordered.isEmpty()}" }
         return result.rebuild(ordered)
     }
 
@@ -367,13 +362,7 @@ internal class PackageManagerEntryFilterModule(
         }.getOrNull()
     }
 
-    private val diagnosticLimiter = HookDiagnosticRateLimiter()
-
-    private fun recordDiagnostic(message: String) {
-        if (!RuntimeDiagnosticState.enabled) return
-        if (!diagnosticLimiter.allow(message)) return
-        record(message)
-    }
+    private val diagnosticLogger = HookLogger(::record)
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"
