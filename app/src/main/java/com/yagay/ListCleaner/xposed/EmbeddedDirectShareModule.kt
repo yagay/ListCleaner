@@ -207,16 +207,12 @@ internal class EmbeddedDirectShareModule(host: XposedHandlerHost) : XposedHandle
         if (changedLists > 0) {
             runCatching { ReflectionAccess.noArgMethod(adapter.javaClass, "notifyDataSetChanged")?.invoke(adapter) }
                 .onFailure { record("NOTIFY_FAILED profile=${profile.id} error=${it.javaClass.name}") }
-            recordDiagnostic(
-                "FILTER profile=${profile.id} lists=$changedLists before=$beforeCount after=$afterCount " +
+            diagnosticLogger.debug { "FILTER profile=${profile.id} lists=$changedLists before=$beforeCount after=$afterCount " +
                     "parsed=$parsedCount selected=${selected.size} priorities=${priorities.size} " +
-                    "empty=$empty observed=${observed.size} persisted=$persisted"
-            )
+                    "empty=$empty observed=${observed.size} queued=$persisted" }
         } else {
-            recordDiagnostic(
-                "HIT profile=${profile.id} lists=${lists.size} parsed=$parsedCount selected=${selected.size} " +
-                    "priorities=${priorities.size} empty=$empty observed=${observed.size} persisted=$persisted"
-            )
+            diagnosticLogger.debug { "HIT profile=${profile.id} lists=${lists.size} parsed=$parsedCount selected=${selected.size} " +
+                    "priorities=${priorities.size} empty=$empty observed=${observed.size} queued=$persisted" }
         }
         original
     }
@@ -354,13 +350,7 @@ internal class EmbeddedDirectShareModule(host: XposedHandlerHost) : XposedHandle
         return ParsedTarget(packageName, rule, observed)
     }
 
-    private val diagnosticLimiter = HookDiagnosticRateLimiter()
-
-    private fun recordDiagnostic(message: String) {
-        if (!RuntimeDiagnosticState.enabled) return
-        if (!diagnosticLimiter.allow(message)) return
-        record(message)
-    }
+    private val diagnosticLogger = HookLogger(::record)
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"

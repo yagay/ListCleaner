@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="lc_launcher_entry_title">应用入口</string>
+    <string name="lc_hide_launcher_icon">隐藏桌面图标</string>
+    <string name="lc_hide_launcher_icon_help">隐藏普通桌面入口。可通过 LSPosed → 模块 → ListCleaner → 启动打开。部分桌面仍可能显示应用信息入口。</string>
+    <string name="lc_hide_launcher_icon_confirm">请先确认可以通过 LSPosed 打开 ListCleaner。隐藏桌面入口后，可通过 LSPosed 返回此处关闭开关。</string>
+    <string name="lc_hide_launcher_icon_error">无法安全切换桌面入口，请确认 LSPosed 设置入口可用。</string>
+</resources>

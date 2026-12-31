@@ -13,7 +13,7 @@ class ComponentReconcileReceiver : BroadcastReceiver() {
             Intent.ACTION_PACKAGE_ADDED,
             Intent.ACTION_PACKAGE_REPLACED,
             Intent.ACTION_PACKAGE_REMOVED -> {
-                (context.applicationContext as? ListCleanerApp)?.catalog?.invalidate(packageName)
+                (context.applicationContext as? ListCleanerApp)?.invalidateCatalogIfInitialized(packageName)
                 // Root component snapshots are independent from the intent resolver cache.
                 // Invalidate their freshness too, including uninstall events.
                 val prefs = context.getSharedPreferences(COMPONENT_CACHE_PREFS, Context.MODE_PRIVATE)
@@ -34,7 +34,10 @@ class ComponentReconcileReceiver : BroadcastReceiver() {
             else -> return
         }
         Log.i(TAG, "SCHEDULE reason=$reason package=${packageName ?: "none"}")
-        ComponentReconcileJobService.schedule(context, reason)
+        val app = context.applicationContext as? ListCleanerApp ?: return
+        if (com.yagay.ListCleaner.data.PersistentComponentStore(app).disabledKeys().isNotEmpty()) {
+            ComponentReconcileJobService.schedule(context, reason)
+        }
     }
 
     companion object {

@@ -109,10 +109,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         UiPreferencesStore.rememberAppType(app, filter, "rules")
     }
 
+    fun refreshSpaces() {
+        viewModelScope.launch {
+            app.spaces.refresh()
+            val userId = app.spaces.selected.value
+            if (app.rules.activeUser.value != userId) {
+                selectSpace(userId)
+            } else if (userId != app.spaces.currentUserId) {
+                val previousState = app.spaces.scanState.value
+                val previousPackages = installedPackages.value
+                app.spaces.refreshInstalledPackages(userId)
+                if (app.spaces.selected.value != userId) return@launch
+                val packagesChanged = previousPackages != installedPackages.value
+                if (app.spaces.scanState.value == com.yagay.ListCleaner.data.SpacePackageScanState.READY &&
+                    (previousState != com.yagay.ListCleaner.data.SpacePackageScanState.READY ||
+                        packagesChanged || candidateController.candidates.value.isEmpty())) {
+                    // A non-empty cached Entry list does not mean the package inventory is current.
+                    // Keep each profile separate and invalidate both independently scanned catalogs.
+                    app.catalog.invalidate()
+                    if (packagesChanged) rootComponents.invalidateProfilePackages(userId)
+                    refresh(forceCatalog = true)
+                }
+            }
+        }
+    }
+
     fun selectSpace(userId: Int) {
         if (rootComponents.busy.value || !app.spaces.select(userId)) return
-        candidateController.clearForSpaceChange()
         app.rules.switchSpace(userId)
+        candidateController.clearForSpaceChange()
         bulkLocks.notifySpaceChanged()
         rootComponents.switchSpace(userId)
         setQuery("")
@@ -163,6 +188,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissComponentRootNotice() = rootComponents.dismissRootNotice()
     fun refreshComponents() = rootComponents.refresh()
     fun lastScanDetails(): String = app.catalog.lastReport.takeLast(8_000)
+    fun profileComponentScanDetails(): String = rootComponents.profileScanDiagnostics
 
     fun refreshAllCategories() {
         refresh(forceCatalog = true, manualProactive = true)

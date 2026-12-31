@@ -204,7 +204,7 @@ internal class SystemManagerEntryFilterModule(host: XposedHandlerHost) : XposedH
         val managerAccessibilityPreview = kind == IntentKind.ACCESSIBILITY &&
             ManagerIdentity.matches(caller.uid, policy.managerAppId)
         val returned = if (!shouldFilter(caller, policy) && !managerAccessibilityPreview) {
-            recordDiagnostic("AUTHORITY_OBSERVED kind=$kind callerUid=${caller.uid} filterAllowed=false")
+            diagnosticLogger.debug { "AUTHORITY_OBSERVED kind=$kind callerUid=${caller.uid} filterAllowed=false" }
             original
         } else {
             filterComponentResult(original, kind, caller.uid, policy, componentOf)
@@ -239,14 +239,12 @@ internal class SystemManagerEntryFilterModule(host: XposedHandlerHost) : XposedH
                 if (shouldFilter(caller, policy)) {
                     filterComponentResult(original, IntentKind.INPUT_METHOD, caller.uid, policy, ::inputMethodComponent)
                 } else {
-                    recordDiagnostic("AUTHORITY_OBSERVED kind=${IntentKind.INPUT_METHOD} callerUid=${caller.uid} filterAllowed=false")
+                    diagnosticLogger.debug { "AUTHORITY_OBSERVED kind=${IntentKind.INPUT_METHOD} callerUid=${caller.uid} filterAllowed=false" }
                     original
                 }
             } else {
-                recordDiagnostic(
-                    "IME_BRIDGE outerResult=${original?.javaClass?.name ?: "null"} callerUid=${caller.uid} " +
-                        "callerProcess=${caller.process ?: "unknown"}"
-                )
+                diagnosticLogger.debug { "IME_BRIDGE outerResult=${original?.javaClass?.name ?: "null"} callerUid=${caller.uid} " +
+                        "callerProcess=${caller.process ?: "unknown"}" }
                 original
             }
         } finally {
@@ -295,7 +293,7 @@ internal class SystemManagerEntryFilterModule(host: XposedHandlerHost) : XposedH
         val selected = policy.selected(kind)
         val priorities = policy.priorities(kind)
         if ((policy.modeFor(kind) == DisplayMode.SHOW_ALL || selected.isEmpty()) && priorities.isEmpty()) {
-            recordDiagnostic("MANAGER_HIT kind=$kind callerUid=$callerUid count=${result.values.size}")
+            diagnosticLogger.debug { "MANAGER_HIT kind=$kind callerUid=$callerUid count=${result.values.size}" }
             return original
         }
 
@@ -319,10 +317,8 @@ internal class SystemManagerEntryFilterModule(host: XposedHandlerHost) : XposedH
             { value -> AndroidUid.userId(componentOf(value)?.applicationInfo?.uid ?: 0) },
         )
         if (removed == 0 && ordered == result.values) return original
-        recordDiagnostic(
-            "MANAGER_FILTER kind=$kind callerUid=$callerUid before=${result.values.size} " +
-                "after=${ordered.size} removed=$removed priorities=${priorities.size}"
-        )
+        diagnosticLogger.debug { "MANAGER_FILTER kind=$kind callerUid=$callerUid before=${result.values.size} " +
+                "after=${ordered.size} removed=$removed priorities=${priorities.size}" }
         return result.rebuild(ordered)
     }
 
@@ -408,13 +404,7 @@ internal class SystemManagerEntryFilterModule(host: XposedHandlerHost) : XposedH
         }
     }
 
-    private val diagnosticLimiter = HookDiagnosticRateLimiter()
-
-    private fun recordDiagnostic(message: String) {
-        if (!RuntimeDiagnosticState.enabled) return
-        if (!diagnosticLimiter.allow(message)) return
-        record(message)
-    }
+    private val diagnosticLogger = HookLogger(::record)
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"

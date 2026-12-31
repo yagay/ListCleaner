@@ -37,6 +37,7 @@ internal fun SettingsResetControls(onColorModeChange: (UiColorMode) -> Unit) {
             confirmButton = {
                 AdaptiveTextButton(onClick = {
                     confirm = false
+                    LauncherIconVisibility.setHidden(context, false)
                     UiPreferencesStore.reset(context)
                     onColorModeChange(UiColorMode.SYSTEM)
                 }) { AdaptiveText(stringResource(R.string.common_ok)) }

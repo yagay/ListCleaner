@@ -192,9 +192,9 @@ internal class NfcPaymentModule(host: XposedHandlerHost) : XposedHandler(host) {
             callerUid = callerUid,
             requestAction = "android.nfc.cardemulation.payment",
         )
-        recordDiagnostic("PAYMENT_RETURN user=$userId callerUid=$callerUid count=${returnedComponents.size} filtered=${filtered != values} internal=$localInternalCall manager=$managerQuery")
+        diagnosticLogger.debug { "PAYMENT_RETURN user=$userId callerUid=$callerUid count=${returnedComponents.size} filtered=${filtered != values} internal=$localInternalCall manager=$managerQuery" }
         if (filtered == values) original else {
-            recordDiagnostic("FILTER category=$category user=$userId callerUid=$callerUid before=${values.size} after=${filtered.size} selected=${selected.size}")
+            diagnosticLogger.debug { "FILTER category=$category user=$userId callerUid=$callerUid before=${values.size} after=${filtered.size} selected=${selected.size}" }
             ArrayList(filtered)
         }
     }
@@ -235,13 +235,7 @@ internal class NfcPaymentModule(host: XposedHandlerHost) : XposedHandler(host) {
     private fun componentOf(value: Any?): ComponentName? =
         ReflectionAccess.invokeNoArg(value, "getComponent") as? ComponentName
 
-    private val diagnosticLimiter = HookDiagnosticRateLimiter()
-
-    private fun recordDiagnostic(message: String) {
-        if (!RuntimeDiagnosticState.enabled) return
-        if (!diagnosticLimiter.allow(message)) return
-        record(message)
-    }
+    private val diagnosticLogger = HookLogger(::record)
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"

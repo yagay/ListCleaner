@@ -273,10 +273,10 @@ internal class RoleControllerModule(host: XposedHandlerHost) : XposedHandler(hos
             requestAction = roleName, requestToken = requestToken,
         )
         if (filtered == values) {
-            recordDiagnostic("HIT role=$roleName kind=$kind count=${values.size} selectedPackages=${selectedPackages.size}")
+            diagnosticLogger.debug { "HIT role=$roleName kind=$kind count=${values.size} selectedPackages=${selectedPackages.size}" }
             original
         } else {
-            recordDiagnostic("FILTER role=$roleName kind=$kind before=${values.size} after=${filtered.size}")
+            diagnosticLogger.debug { "FILTER role=$roleName kind=$kind before=${values.size} after=${filtered.size}" }
             ArrayList(filtered)
         }
     }
@@ -319,13 +319,7 @@ internal class RoleControllerModule(host: XposedHandlerHost) : XposedHandler(hos
         return "permissioncontroller" in value || "rolecontroller" in value || "role.controller" in value
     }
 
-    private val diagnosticLimiter = HookDiagnosticRateLimiter()
-
-    private fun recordDiagnostic(message: String) {
-        if (!RuntimeDiagnosticState.enabled) return
-        if (!diagnosticLimiter.allow(message)) return
-        record(message)
-    }
+    private val diagnosticLogger = HookLogger(::record)
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"

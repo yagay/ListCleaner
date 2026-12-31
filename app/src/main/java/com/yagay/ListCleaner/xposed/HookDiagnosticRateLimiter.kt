@@ -9,12 +9,17 @@ internal class HookDiagnosticRateLimiter(
     private val windowMillis: Long = 5_000L,
     private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
+    private var limitAll = false
+
+    constructor(maxEventsPerWindow: Int, windowMillis: Long, limitAll: Boolean) :
+        this(maxEventsPerWindow, windowMillis) { this.limitAll = limitAll }
+
     private var window: Long = Long.MIN_VALUE
     private var count: Int = 0
 
     @Synchronized
     fun allow(message: String): Boolean {
-        if (HOT_PREFIXES.none(message::startsWith)) return true
+        if (!limitAll && HOT_PREFIXES.none(message::startsWith)) return true
         val bucket = elapsedMillis() / windowMillis
         if (window != bucket) {
             window = bucket
@@ -50,6 +55,9 @@ internal class HookDiagnosticRateLimiter(
             "SCAN_OK ",
             "SCAN_FINISHED ",
             "SCAN_SKIPPED ",
+            "SCAN_DEFERRED ",
+            "OBSERVER_DEFERRED ",
+            "RUNTIME_RETURN_CAPTURE_CACHED ",
             "AUTOFILL_LEGACY_QUERY ",
         )
     }

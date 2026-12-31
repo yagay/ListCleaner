@@ -30,6 +30,14 @@ internal class ComponentStateGuardModule(host: XposedHandlerHost) : XposedHandle
     private var protectedComponents: Set<String> = emptySet()
 
     private val installedMethods = ConcurrentHashMap.newKeySet<String>()
+    private val reconciler by lazy {
+        SystemComponentReconciler(::effectiveProtectedComponents, ::record)
+    }
+
+    private fun effectiveProtectedComponents(): Set<String> {
+        val runtime = RuntimeComponentPolicy.snapshot()
+        return if (runtime.authoritative) runtime.protectedComponents else protectedComponents
+    }
 
     private val preferences by lazy(LazyThreadSafetyMode.PUBLICATION) {
         getRemotePreferences(RuleRepository.REMOTE_PREFS)
@@ -43,6 +51,7 @@ internal class ComponentStateGuardModule(host: XposedHandlerHost) : XposedHandle
         processName = "system"
         initializePreferences()
         installHooks(param.classLoader)
+        reconciler.start()
     }
 
     override fun replaceHookHandle(handle: XposedInterface.HookHandle): Boolean {
@@ -213,9 +222,7 @@ internal class ComponentStateGuardModule(host: XposedHandlerHost) : XposedHandle
         if (newState != PackageManager.COMPONENT_ENABLED_STATE_DEFAULT &&
             newState != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) return false
         val key = PersistentComponentState.key(userId, component)
-        val runtime = RuntimeComponentPolicy.snapshot()
-        val protected = if (runtime.authoritative) runtime.protectedComponents else protectedComponents
-        return key in protected
+        return key in effectiveProtectedComponents()
     }
 
     private fun record(message: String) {

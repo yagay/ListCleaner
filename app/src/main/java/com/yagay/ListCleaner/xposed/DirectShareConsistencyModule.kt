@@ -181,7 +181,7 @@ internal class DirectShareConsistencyModule(host: XposedHandlerHost) : XposedHan
         if (targets.isEmpty()) {
             val selected = policyProvider.snapshot(com.yagay.ListCleaner.domain.AndroidUid.userId(Process.myUid())).selected(IntentKind.DIRECT_SHARE)
             collapseEmptyDirectShare = selected.isNotEmpty()
-            recordDiagnostic("DELIVERY_HIT count=0 collapse=$collapseEmptyDirectShare")
+            diagnosticLogger.debug { "DELIVERY_HIT count=0 collapse=$collapseEmptyDirectShare" }
             return@Hooker chain.proceed()
         }
 
@@ -194,10 +194,8 @@ internal class DirectShareConsistencyModule(host: XposedHandlerHost) : XposedHan
             else record
         }
         val persisted = observedPersistence.merge(observed)
-        recordDiagnostic(
-            "DELIVERY_HIT count=${targets.size} parsed=${parsed.count { it.rule != null }} " +
-                "observed=${observed.size} persisted=$persisted"
-        )
+        diagnosticLogger.debug { "DELIVERY_HIT count=${targets.size} parsed=${parsed.count { it.rule != null }} " +
+                "observed=${observed.size} queued=$persisted" }
 
         val receiver = chain.thisObject ?: return@Hooker chain.proceed()
         val visibleSharePackages = visibleSharePackages(receiver, chain.args)
@@ -229,10 +227,8 @@ internal class DirectShareConsistencyModule(host: XposedHandlerHost) : XposedHan
             replacement[index] = keptIndices.map { paired[it] }
         }
 
-        recordDiagnostic(
-            "FILTER before=${targets.size} after=${keptIndices.size} collapse=$collapseEmptyDirectShare " +
-                "visibleApps=${visibleSharePackages.size} selected=${selected.size} priorities=${priorities.size}"
-        )
+        diagnosticLogger.debug { "FILTER before=${targets.size} after=${keptIndices.size} collapse=$collapseEmptyDirectShare " +
+                "visibleApps=${visibleSharePackages.size} selected=${selected.size} priorities=${priorities.size}" }
         chain.proceed(replacement)
     }
 
@@ -347,13 +343,7 @@ internal class DirectShareConsistencyModule(host: XposedHandlerHost) : XposedHan
             list.firstOrNull { it != null }?.javaClass?.name == APP_TARGET_CLASS
         }
 
-    private val diagnosticLimiter = HookDiagnosticRateLimiter()
-
-    private fun recordDiagnostic(message: String) {
-        if (!RuntimeDiagnosticState.enabled) return
-        if (!diagnosticLimiter.allow(message)) return
-        record(message)
-    }
+    private val diagnosticLogger = HookLogger(::record)
 
     private fun record(message: String) {
         val line = "pid=${Process.myPid()} process=$processName $message"

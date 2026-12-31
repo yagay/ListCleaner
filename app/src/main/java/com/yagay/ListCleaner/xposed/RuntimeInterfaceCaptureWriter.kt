@@ -1,10 +1,8 @@
 package com.yagay.ListCleaner.xposed
 
 import android.content.Context
-import android.net.Uri
 import android.os.Bundle
-import android.os.UserHandle
-import android.os.UserManager
+import com.yagay.ListCleaner.runtime.HookCaptureMailbox
 import com.yagay.ListCleaner.domain.IntentKind
 import com.yagay.ListCleaner.domain.RuntimeCaptureContract
 import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshot
@@ -13,13 +11,13 @@ import com.yagay.ListCleaner.domain.RuntimeInterfaceSnapshotCodec
 /**
  * Captures only component and package identifiers. Never write Hook RemotePreferences:
  * the LSPosed remote store is read-only inside hooked processes on supported builds.
- * Transport on a worker through an authenticated manager-owned provider instead.
+ * Cache on a worker; the manager retrieves observations only while visible or previewing.
  */
 internal class RuntimeInterfaceCaptureWriter(
     private val record: (String) -> Unit,
 ) {
-    private val diagnosticLimiter = HookDiagnosticRateLimiter()
-    private val failureLimiter = HookDiagnosticRateLimiter(maxEventsPerWindow = 4, windowMillis = 60_000L)
+
+    private val logger = HookLogger(record)
     private var lastKey = ""
     private var lastContent = ""
     private var lastMillis = 0L
@@ -58,15 +56,17 @@ internal class RuntimeInterfaceCaptureWriter(
             truncated = uniquePackages.size > RuntimeInterfaceSnapshotCodec.MAX_PACKAGES ||
                 uniqueComponents.size > RuntimeInterfaceSnapshotCodec.MAX_PACKAGES,
         )
-        // Bind to immutable identifiers before enqueue: never retain a Resolver Activity.
-        SharedBackgroundExecutor.execute {
+        // Bind to immutable identifiers before enqueue: never retain a Resolver Activity in the mailbox.
+        val safeContext = context?.applicationContext
+        val captureKey = "interface/$kind/$source/$userId/$callerUid/$requestAction/$requestMimeType/$requestHost/$requestToken"
+        val queued = HookTaskScheduler.captureLatest(captureKey) {
             runCatching {
                 val encoded = RuntimeInterfaceSnapshotCodec.encode(snapshot)
                 if (encoded.isBlank()) {
-                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=unencodable")
-                    return@execute
+                    logger.debug { "RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=unencodable" }
+                    return@captureLatest
                 }
-                val key = "$kind/$source/$userId/$callerUid/$requestAction/$requestMimeType/$requestHost"
+                val key = "$kind/$source/$userId/$callerUid/$requestAction/$requestMimeType/$requestHost/$requestToken"
                 // RoleController/ShortcutService return package-only lists.
                 // Component-only deduplication incorrectly drops a changed package list.
                 val digest = buildString {
@@ -85,81 +85,32 @@ internal class RuntimeInterfaceCaptureWriter(
                 }
                 val now = System.currentTimeMillis()
                 if (key == lastKey && digest == lastContent && now - lastMillis in 0L..1200L) {
-                    return@execute
+                    return@captureLatest
                 }
-                val ctx = context?.applicationContext ?: context ?: findFrameworkContext()
+                val ctx = safeContext ?: findFrameworkContext()
                 if (ctx == null) {
-                    recordFailure("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=no_framework_context")
-                    return@execute
-                }
-                // Wait until User 0 CE storage is unlocked and the manager provider is published.
-                // During Direct Boot or app update, ContentResolver.call throws IllegalArgumentException.
-                val userManager = runCatching { ctx.getSystemService(UserManager::class.java) }.getOrNull()
-                val user0Unlocked = runCatching {
-                    userManager?.isUserUnlocked(UserHandle.getUserHandleForUid(0))
-                }.getOrNull() ?: userManager?.isUserUnlocked
-                if (user0Unlocked == false) {
-                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=user_locked")
-                    return@execute
-                }
-                // Never cold-start the manager UI process from system_server just to write a
-                // passive capture snapshot; ColorOS kills it immediately and triggers am_wtf.
-                if (android.os.Process.myUid() == android.os.Process.SYSTEM_UID && !isManagerRunning(ctx)) {
-                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=manager_not_running")
-                    return@execute
-                }
-                @Suppress("DEPRECATION")
-                val providerInfo = runCatching {
-                    ctx.packageManager.resolveContentProvider(RuntimeCaptureContract.AUTHORITY, 0)
-                }.getOrNull()
-                if (providerInfo == null) {
-                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=provider_unavailable")
-                    return@execute
+                    logger.failure { "RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=no_framework_context" }
+                    return@captureLatest
                 }
                 val extras = Bundle().apply {
                     putString("kind", kind.name)
                     putString(RuntimeCaptureContract.KEY_SNAPSHOT, encoded)
                     putBoolean(RuntimeCaptureContract.KEY_ORDERED, resolverOrdered)
                 }
-                val uri = Uri.parse("content://${RuntimeCaptureContract.AUTHORITY}")
-                val client = ctx.contentResolver.acquireUnstableContentProviderClient(uri)
-                if (client == null) {
-                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=client_unavailable")
-                    return@execute
-                }
-                val result = try {
-                    client.call(RuntimeCaptureContract.METHOD_PUBLISH, null, extras)
-                } finally {
-                    client.close()
-                }
-                if (result?.getBoolean("accepted", false) != true) {
-                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=receiver_rejected")
-                    return@execute
+                if (!HookCaptureMailbox.store(ctx, key, RuntimeCaptureContract.METHOD_PUBLISH,
+                        extras, encoded.length)) {
+                    logger.failure { "RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=mailbox_rejected" }
+                    return@captureLatest
                 }
                 lastKey = key
                 lastContent = digest
                 lastMillis = now
-                recordDiagnostic("RUNTIME_RETURN_CAPTURE_DELIVERED kind=$kind source=$source count=${snapshot.totalComponents}")
+                logger.debug { "RUNTIME_RETURN_CAPTURE_CACHED kind=$kind source=$source count=${snapshot.totalComponents}" }
             }.onFailure {
-                val unknownUri = it is IllegalArgumentException &&
-                    it.message?.contains("Unknown", ignoreCase = true) == true
-                if (unknownUri || it is android.os.DeadObjectException) {
-                    recordDiagnostic("RUNTIME_RETURN_CAPTURE_SKIPPED kind=$kind reason=${if (unknownUri) "provider_unknown" else "provider_died"}")
-                } else {
-                    val detail = it.message?.replace('\n', ' ')?.take(120) ?: "none"
-                    recordFailure("RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=${it.javaClass.name} message=$detail")
-                }
+                logger.failure { "RUNTIME_RETURN_CAPTURE_FAILED kind=$kind error=${it.javaClass.name}" }
             }
         }
-    }
-
-    private fun recordDiagnostic(message: String) {
-        if (!RuntimeDiagnosticState.enabled) return
-        if (diagnosticLimiter.allow(message)) record(message)
-    }
-
-    private fun recordFailure(message: String) {
-        if (failureLimiter.allow(message)) record(message)
+        if (!queued) logger.failure { "RUNTIME_RETURN_CAPTURE_QUEUE_FULL kind=$kind" }
     }
 
     fun shutdown() {

@@ -22,6 +22,7 @@ internal object PreviewCaptureSessionStore {
         action: String?, mime: String?, host: String?,
         startedAt: Long = System.currentTimeMillis(),
     ): String {
+        ManagerCaptureInbox.holdForPreview(context)
         val id = UUID.randomUUID().toString()
         val previous = prefs(context).getString(PREFIX + "id", null)
         val saved = prefs(context).edit()
@@ -37,7 +38,7 @@ internal object PreviewCaptureSessionStore {
         return if (saved) id else ""
     }
 
-    /** Called by the UID-verified receiver, not directly by hooked processes. */
+    /** Called by the UID-verified inbox, not directly by hooked processes. */
     fun recordIfMatching(context: Context, snapshot: RuntimeInterfaceSnapshot, encoded: String) {
         val prefs = prefs(context)
         val id = prefs.getString(PREFIX + "id", null) ?: return

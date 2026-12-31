@@ -53,6 +53,52 @@ object NotificationCleanupController {
     private val mutableConnected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = mutableConnected.asStateFlow()
     @Volatile private var listener: ListCleanerNotificationListener? = null
+    @Volatile private var foregroundSession = false
+
+    fun startForegroundSession(context: Context) {
+        foregroundSession = true
+        loadHistory(context.applicationContext)
+        val component = android.content.ComponentName(context, ListCleanerNotificationListener::class.java)
+        if (androidx.core.app.NotificationManagerCompat.getEnabledListenerPackages(context)
+                .contains(context.packageName)) {
+            runCatching { NotificationListenerService.requestRebind(component) }
+        }
+    }
+
+    fun stopForegroundSession() {
+        foregroundSession = false
+        listener?.let { current ->
+            detach(current)
+            runCatching { current.requestUnbind() }
+        }
+    }
+
+    internal fun acceptHookHistory(context: Context, encoded: String): Boolean {
+        if (encoded.length !in 2..350_000) return false
+        val rows = runCatching {
+            val array = JSONArray(encoded)
+            if (array.length() > 1024) return false
+            (0 until array.length()).mapNotNull { index ->
+                val item = array.getJSONObject(index)
+                val pkg = item.getString("pkg")
+                val channel = item.getString("channel")
+                val user = item.getInt("user")
+                if (!com.yagay.ListCleaner.domain.PackageIdentity.valid(pkg) ||
+                    channel.length !in 1..512 || user !in 0..21474) null
+                else ActiveNotificationRow("observed:hook:$index", pkg, channel, user,
+                    item.optBoolean("protected", true), item.optString("category").take(64).ifBlank { null })
+            }
+        }.getOrNull() ?: return false
+        synchronized(this) {
+            loadHistory(context)
+            rows.forEach { history[observationKey(it)] = it }
+            while (history.size > 4000) history.remove(history.keys.first())
+            mutableHistory.value = history.values.toList()
+            mutableScan.value = mutableScan.value.copy(observed = history.size)
+            saveHistory(context)
+        }
+        return true
+    }
     private const val HISTORY_PREF = "notification_observation"
     private const val HISTORY_KEY = "channels_v1"
 
@@ -108,6 +154,10 @@ object NotificationCleanupController {
 
 
     internal fun attach(value: ListCleanerNotificationListener) {
+        if (!foregroundSession) {
+            runCatching { value.requestUnbind() }
+            return
+        }
         listener = value
         loadHistory(value.applicationContext)
         mutableConnected.value = true
@@ -152,6 +202,7 @@ object NotificationCleanupController {
     /** Root probe is read-only. Failure is not proof of an empty channel registry. */
     // Resolve UIDs in the selected Android user; reuse one Root package listing.
     private val rootPackageUids = mutableMapOf<Int, Map<String, Int>>()
+    @Volatile private var rootChannelProbeUnavailable = false
 
     @Synchronized
     fun invalidateChannelScanCache(userId: Int) {
@@ -194,17 +245,26 @@ object NotificationCleanupController {
             val valid = packages.distinct().filter {
                 it.matches(Regex("[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+"))
             }
-            if (apk != null && apk.startsWith("/") && !apk.contains("'") && !apk.contains("\\n")) {
+            if (!rootChannelProbeUnavailable && apk != null && apk.startsWith("/") && !apk.contains("'") && !apk.contains("\\n")) {
                 for (batch in valid.chunked(32)) {
                     val pairs = batch.mapNotNull { pkg ->
                         targetPackageUid(pkg, userId)?.let { uid -> "$pkg $uid" }
                     }
-                    if (pairs.isEmpty()) continue
+                    if (pairs.isEmpty() || rootChannelProbeUnavailable) continue
                     val command = "CLASSPATH='$apk' app_process /system/bin " +
                         "com.yagay.ListCleaner.runtime.RootNotificationChannelProbe " +
                         pairs.joinToString(" ")
                     val response = runCatching { ComponentRootCommand.runReadOnly(command) }.getOrNull()
-                    if (response == null || response.exitCode != 0 || response.timedOut) continue
+                    if (response == null || response.exitCode != 0 || response.timedOut) {
+                        // Some Android builds cannot load APK classes via app_process.
+                        // Stop launching crashing children; use the supported listener fallback.
+                        if (response == null || !response.timedOut) {
+                            rootChannelProbeUnavailable = true
+                            android.util.Log.w("ListCleaner.Channels", "Root channel probe unavailable; falling back to listener. " +
+                                response?.output?.take(180).orEmpty())
+                        }
+                        continue
+                    }
                     val line = response.output.lineSequence().firstOrNull {
                         it.startsWith("LC_CHANNELS:")
                     } ?: continue

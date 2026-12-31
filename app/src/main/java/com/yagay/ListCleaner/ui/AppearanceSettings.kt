@@ -35,6 +35,9 @@ internal fun SettingsAppearanceControls(
 ) {
     val context = LocalContext.current
     val current = UiPreferencesRuntime.current
+    SettingsArea(stringResource(R.string.lc_launcher_entry_title)) {
+        LauncherIconSettings()
+    }
     SettingsArea(stringResource(R.string.lc_settings_theme_group)) {
         SettingsChoices(
             title = stringResource(R.string.ui_color_mode_title),
